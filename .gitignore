@@ -1,0 +1,12 @@
+/target
+# prek
+.prek/
+# proptest regressions
+proptest-regressions/
+# documentation and learning materials (not tracked)
+/lessons/
+/docs/
+/assets/
+/openspec/
+# all markdown files
+*.md

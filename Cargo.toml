@@ -1,0 +1,11 @@
+[package]
+name = "cache-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
+rand = "0.8"
+
+[dev-dependencies]
+proptest = "1"
