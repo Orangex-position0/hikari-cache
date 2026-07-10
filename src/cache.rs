@@ -1,10 +1,12 @@
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::sync::RwLock;
 
 use crate::cache::ttl::TtlCache;
 
 pub mod lru;
+pub mod singleflight;
 pub mod ttl;
 
 /// Concurrency safe cache wrapper around [`TtlCache`].
@@ -58,6 +60,19 @@ impl<V: Clone + Send + Sync> ConcurrentCache<V> {
     pub async fn is_empty(&self) -> bool {
         self.inner.read().await.is_empty()
     }
+}
+
+pub struct CacheEntry {
+    pub value: Option<Bytes>,
+    pub expire_at: std::time::Instant,
+}
+
+/// Abstraction for a cache
+pub trait Cache: Send + Sync {
+    /// get cache
+    fn get(&self, key: &str) -> Option<CacheEntry>;
+    /// set cache
+    fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration);
 }
 
 #[cfg(test)]
