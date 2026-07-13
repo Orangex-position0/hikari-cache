@@ -2,15 +2,15 @@ use thiserror::Error;
 
 #[derive(Error, Debug, Clone)]
 pub enum CacheError {
-    /// 回源加载失败
+    /// Failed to load from the backing source (getter).
     #[error("getter error: {0}")]
     GetterError(String),
 
-    /// 缓存内部错误
+    /// Internal cache error.
     #[error("cache internal error: {0}")]
     InternalError(String),
 
-    /// 请求超时
+    /// Request timeout.
     #[error("request timeout: {0}")]
     Timeout(String),
 }

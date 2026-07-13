@@ -2,20 +2,22 @@ use crate::cache::Cache;
 use crate::cache::singleflight::SingleFlight;
 use crate::error::CacheError;
 use crate::getter::Getter;
+use crate::http::client::CacheClient;
+use crate::peer::PeerPicker;
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::RwLock;
 
-/// 缓存组配置
+/// Cache group configuration.
 #[derive(Clone)]
 pub struct CacheGroupConfig {
-    /// 空值缓存的 TTL
+    /// TTL for cached null values.
     pub null_cache_ttl: Duration,
-    /// 正常值的 TTL
+    /// TTL for normal values.
     pub cache_ttl: Duration,
-    /// 异步提前刷新窗口
+    /// Async refresh-ahead window.
     pub refresh_ahead_window: Duration,
 }
 
@@ -29,13 +31,16 @@ impl Default for CacheGroupConfig {
     }
 }
 
-/// 缓存组 -- 核心编排组件
+/// Cache group — the core orchestration component.
 pub struct CacheGroup<C: Cache> {
     name: String,
-    cache: Arc<RwLock<C>>,
+    cache: Arc<tokio::sync::RwLock<C>>,
     getter: Arc<dyn Getter>,
     singleflight: SingleFlight<Option<Bytes>, CacheError>,
     config: CacheGroupConfig,
+    // Decides which node owns a key.
+    peers: Option<Arc<dyn PeerPicker>>,
+    http_client: Option<Arc<CacheClient>>,
 }
 
 impl<C: Cache + 'static> Clone for CacheGroup<C> {
@@ -46,8 +51,18 @@ impl<C: Cache + 'static> Clone for CacheGroup<C> {
             getter: Arc::clone(&self.getter),
             singleflight: self.singleflight.clone(),
             config: self.config.clone(),
+            peers: self.peers.clone(),
+            http_client: self.http_client.clone(),
         }
     }
+}
+
+/// Result of a peer fetch: lets the caller branch cleanly between a "peer hit" and a "local load".
+enum PeerFetch {
+    /// Do not use a peer: no peers configured, the key is owned locally, or the peer is unreachable (warning already logged).
+    LocalFallback,
+    /// The peer returned a result (Some = has a value, None = owner confirms the key does not exist).
+    Remote(Option<Bytes>),
 }
 
 impl<C: Cache + 'static> CacheGroup<C> {
@@ -63,6 +78,8 @@ impl<C: Cache + 'static> CacheGroup<C> {
             getter,
             singleflight: SingleFlight::new(),
             config,
+            peers: None,
+            http_client: None,
         }
     }
 
@@ -83,7 +100,7 @@ impl<C: Cache + 'static> CacheGroup<C> {
                     let elapsed = self.config.cache_ttl.saturating_sub(ttl_remaining);
 
                     if elapsed >= refresh_threshold && entry.value.is_some() {
-                        // 在 refreshAhead 窗口内，触发异步刷新
+                        // Within the refresh-ahead window, trigger an async refresh.
                         self.spawn_refresh(key.to_string());
                     }
 
@@ -92,31 +109,57 @@ impl<C: Cache + 'static> CacheGroup<C> {
             }
         }
 
-        // 2. if cache not hit, use singleflight to load from getter
-        let result = self
-            .singleflight
-            .do_call(key, || {
-                let getter = Arc::clone(&self.getter);
-                async move { getter.get(key).await }
-            })
-            .await;
-
-        match result {
-            Ok(value) => {
-                // 3. write cache
+        // 2. Cache miss: singleflight coalesces the load (try the peer first, fall back to the local getter).
+        //
+        // - pick_peer returns Some(url): the key belongs to a remote peer; fetch from it and return
+        //   directly on success, without writing the local cache (this node is not the owner, which
+        //   avoids divergence with the peer's state).
+        // - pick_peer returns None: this node is the owner; load via the local getter and write the local cache.
+        // - Peer fetch failed (unreachable): fall back to loading via the local getter.
+        let this = self.clone();
+        self.singleflight
+            .do_call(key, || async move {
+                // 2a. Try fetching from the peer; on a hit (including an owner miss) return directly, otherwise fall back.
+                if let PeerFetch::Remote(value) = this.fetch_from_peer(key).await {
+                    return Ok(value);
+                }
+                // 2b. Local owner load: getter + write the local cache.
+                let value = this.getter.get(key).await?;
                 let ttl = match &value {
-                    Some(_) => self.config.cache_ttl,
-                    None => self.config.null_cache_ttl,
+                    Some(_) => this.config.cache_ttl,
+                    None => this.config.null_cache_ttl,
                 };
-                let cache = self.cache.write().await;
+                let cache = this.cache.write().await;
                 cache.set(key, value.clone(), ttl);
                 Ok(value)
-            }
-            Err(e) => {
-                // 回源失败，不缓存错误
-                Err(e)
-            }
+            })
+            .await
+    }
+
+    /// Attempts to fetch a cached value from a peer node.
+    ///
+    /// Returns [`PeerFetch`]: `LocalFallback` when no peers are configured, the key is owned
+    /// locally, or the peer is unreachable (warning already logged), so the caller can fall back
+    /// to a local load; `Remote` on a peer hit (including an owner-confirmed miss).
+    async fn fetch_from_peer(&self, key: &str) -> PeerFetch {
+        let peer_url = self.peers.as_ref().and_then(|picker| picker.pick_peer(key));
+        if let Some(peer_url) = peer_url
+            && let Some(client) = self.http_client.as_ref()
+        {
+            return match client.get_from(&peer_url, &self.name, key).await {
+                Ok(value) => PeerFetch::Remote(value),
+                Err(e) => {
+                    tracing::warn!(
+                        peer = %peer_url,
+                        group = %self.name,
+                        error = %e,
+                        "failed to fetch cache from peer, using local fallback"
+                    );
+                    PeerFetch::LocalFallback
+                }
+            };
         }
+        PeerFetch::LocalFallback
     }
 
     /// Spawns a background task to refresh the cached value by key
@@ -146,6 +189,11 @@ impl<C: Cache + 'static> CacheGroup<C> {
             }
         });
     }
+
+    pub fn set_peers(&mut self, peers: Arc<dyn PeerPicker>, http_client: Arc<CacheClient>) {
+        self.peers = Some(peers);
+        self.http_client = Some(http_client);
+    }
 }
 
 #[cfg(test)]
@@ -160,7 +208,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    /// 测试用 Mock Cache（基于 HashMap）
+    /// Mock cache for testing (HashMap-backed).
     struct MockCache {
         data: std::sync::RwLock<HashMap<String, (Option<Bytes>, Instant)>>,
     }
@@ -194,7 +242,7 @@ mod tests {
         }
     }
 
-    /// 测试用 Mock Getter
+    /// Mock getter for testing.
     struct MockGetter {
         data: HashMap<String, Bytes>,
         call_count: AtomicUsize,
@@ -217,14 +265,25 @@ mod tests {
         }
     }
 
-    /// 创建测试用 CacheGroup，返回 (group, getter) 以便验证 call_count
+    /// PeerPicker for testing: returns a fixed URL for every key (simulates a key that always belongs to some peer).
+    struct StaticPicker {
+        url: String,
+    }
+
+    impl PeerPicker for StaticPicker {
+        fn pick_peer(&self, _key: &str) -> Option<String> {
+            Some(self.url.clone())
+        }
+    }
+
+    /// Creates a CacheGroup for testing, returning (group, getter) so call_count can be verified.
     fn create_test_group(
         cache_data: HashMap<String, Bytes>,
     ) -> (CacheGroup<MockCache>, Arc<MockGetter>) {
         create_test_group_with_config(cache_data, CacheGroupConfig::default())
     }
 
-    /// 创建测试用 CacheGroup，允许自定义配置
+    /// Creates a CacheGroup for testing with a custom config.
     fn create_test_group_with_config(
         cache_data: HashMap<String, Bytes>,
         config: CacheGroupConfig,
@@ -313,7 +372,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // --- 验证清单 #3: Getter 返回错误时，所有等待者收到相同错误 ---
+    // --- Checklist #3: when the getter fails, all waiters receive the same error. ---
 
     #[tokio::test]
     async fn should_propagate_error_to_all_waiters() {
@@ -348,11 +407,11 @@ mod tests {
             assert!(result.is_err());
         }
 
-        // 10 个并发请求只触发 1 次 getter 调用
+        // 10 concurrent requests trigger only 1 getter call.
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 1);
     }
 
-    // --- 验证清单 #3: 错误不缓存，重试时重新回源 ---
+    // --- Checklist #3: errors are not cached; retries re-load from the source. ---
 
     #[tokio::test]
     async fn should_not_cache_error_value() {
@@ -375,16 +434,16 @@ mod tests {
         let config = CacheGroupConfig::default();
         let group = CacheGroup::new("no_cache_err", cache, getter.clone(), config);
 
-        // 第一次请求失败
+        // First request fails.
         assert!(group.get("key").await.is_err());
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 1);
 
-        // 错误不缓存，第二次请求再次回源
+        // Error is not cached; the second request loads from the source again.
         assert!(group.get("key").await.is_err());
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 2);
     }
 
-    // --- 验证清单 #5: 空值缓存在 null_cache_ttl 后过期 ---
+    // --- Checklist #5: a cached null value expires after null_cache_ttl. ---
 
     #[tokio::test]
     async fn should_re_fetch_after_null_cache_ttl_expires() {
@@ -394,23 +453,23 @@ mod tests {
         };
         let (group, getter) = create_test_group_with_config(HashMap::new(), config);
 
-        // 第一次：getter 返回 Ok(None)，空值以 50ms TTL 缓存
+        // First time: getter returns Ok(None); the null value is cached with a 50ms TTL.
         assert_eq!(group.get("missing").await.unwrap(), None);
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 1);
 
-        // TTL 内：命中缓存，不回源
+        // Within the TTL: cache hit, no source load.
         assert_eq!(group.get("missing").await.unwrap(), None);
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 1);
 
-        // 等待空值缓存过期
+        // Wait for the null-value cache to expire.
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        // 过期后：重新回源
+        // After expiry: load from the source again.
         assert_eq!(group.get("missing").await.unwrap(), None);
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 2);
     }
 
-    // --- 验证清单 #6: refreshAhead 窗口内触发异步刷新 ---
+    // --- Checklist #6: an async refresh is triggered within the refresh-ahead window. ---
 
     #[tokio::test]
     async fn should_trigger_async_refresh_when_in_refresh_window() {
@@ -424,26 +483,26 @@ mod tests {
         };
         let (group, getter) = create_test_group_with_config(data, config);
 
-        // 初始加载
+        // Initial load.
         assert_eq!(group.get("k").await.unwrap(), Some(Bytes::from("v")));
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 1);
 
-        // 睡眠 50ms，进入 refreshAhead 窗口
-        // ttl_remaining = 50ms, elapsed = 50ms, threshold = 100 - 60 = 40ms
-        // elapsed(50) >= threshold(40) → 触发刷新
+        // Sleep 50ms to enter the refresh-ahead window.
+        // ttl_remaining = 50ms, elapsed = 50ms, threshold = 100 - 60 = 40ms.
+        // elapsed(50) >= threshold(40) -> triggers a refresh.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // 请求返回旧值（不等待刷新完成）
+        // The request returns the stale value (without waiting for the refresh).
         assert_eq!(group.get("k").await.unwrap(), Some(Bytes::from("v")));
 
-        // 等待后台异步刷新完成
+        // Wait for the background async refresh to finish.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        // getter 被再次调用（刷新）
+        // The getter is called again (the refresh).
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 2);
     }
 
-    // --- 验证清单 #7: 异步刷新期间请求不被阻塞 ---
+    // --- Checklist #7: requests are not blocked during an async refresh. ---
 
     #[tokio::test]
     async fn should_not_block_requests_during_async_refresh() {
@@ -457,13 +516,13 @@ mod tests {
         };
         let (group, _getter) = create_test_group_with_config(data, config);
 
-        // 初始加载
+        // Initial load.
         group.get("k").await.unwrap();
 
-        // 进入 refreshAhead 窗口
+        // Enter the refresh-ahead window.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // 并发 burst：所有请求应立即返回旧值，不被刷新阻塞
+        // Concurrent burst: all requests should return the stale value immediately, not blocked by the refresh.
         let mut handles = Vec::new();
         for _ in 0..10 {
             let group = group.clone();
@@ -485,7 +544,7 @@ mod tests {
         }
     }
 
-    // --- 验证清单 #8: 不同 key 在 group 层独立执行 ---
+    // --- Checklist #8: different keys execute independently at the group level. ---
 
     #[tokio::test]
     async fn should_execute_different_keys_independently() {
@@ -504,7 +563,115 @@ mod tests {
         assert_eq!(h1.await.unwrap().unwrap(), Some(Bytes::from("va")));
         assert_eq!(h2.await.unwrap().unwrap(), Some(Bytes::from("vb")));
 
-        // 两个 key 各自回源一次，互不影响
+        // The two keys each load from the source once, independently.
         assert_eq!(getter.call_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn should_fetch_from_peer_on_cache_miss() {
+        use crate::http::server::{CacheState, MockCacheGroup, build_router};
+
+        // Given: start a mock peer server and pre-populate key1=value1 in test_group.
+        let mut groups = HashMap::new();
+        let peer_group = MockCacheGroup::new();
+        peer_group.put("key1", Bytes::from("value1")).await;
+        groups.insert("test_group".to_string(), Arc::new(peer_group));
+        let app = build_router(CacheState::new(groups));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Given: the local CacheGroup cache is empty and the local getter has no data.
+        let getter = Arc::new(MockGetter::new(HashMap::new()));
+        let mut group = CacheGroup::new(
+            "test_group",
+            MockCache::new(),
+            getter.clone(),
+            CacheGroupConfig::default(),
+        );
+
+        // Configure the PeerPicker: always route keys to the mock peer (simulates keys not owned locally).
+        group.set_peers(
+            Arc::new(StaticPicker {
+                url: peer_url.clone(),
+            }),
+            Arc::new(CacheClient::new(&peer_url)),
+        );
+
+        // When: query a key that misses locally but exists on the peer.
+        let result = group.get("key1").await.unwrap();
+
+        // Then: should be fetched from the peer and returned, without falling back to the local getter.
+        assert_eq!(result, Some(Bytes::from("value1")));
+        assert_eq!(
+            getter.call_count.load(Ordering::SeqCst),
+            0,
+            "the local getter must not be called on a peer hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_fallback_to_local_getter_when_peer_unreachable() {
+        // Given: the local getter has data and the peer points at a port with no listener (simulates unreachable).
+        let mut data = HashMap::new();
+        data.insert("key1".to_string(), Bytes::from("from_getter"));
+        let getter = Arc::new(MockGetter::new(data));
+        let mut group = CacheGroup::new(
+            "test_group",
+            MockCache::new(),
+            getter.clone(),
+            CacheGroupConfig::default(),
+        );
+
+        group.set_peers(
+            Arc::new(StaticPicker {
+                url: "http://127.0.0.1:1".into(),
+            }),
+            Arc::new(CacheClient::new("http://127.0.0.1:1")),
+        );
+
+        // When: the peer is unreachable, should fall back to loading via the local getter.
+        let result = group.get("key1").await.unwrap();
+
+        // Then: returns the local getter's value and the getter is called once (confirms the fallback happened).
+        assert_eq!(result, Some(Bytes::from("from_getter")));
+        assert_eq!(
+            getter.call_count.load(Ordering::SeqCst),
+            1,
+            "should fall back to loading via the local getter when the peer is unreachable"
+        );
+    }
+
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn should_log_warning_when_peer_unreachable() {
+        // Given: the peer points at an unreachable address and the local getter provides fallback data.
+        let mut data = HashMap::new();
+        data.insert("key1".to_string(), Bytes::from("from_getter"));
+        let getter = Arc::new(MockGetter::new(data));
+        let mut group = CacheGroup::new(
+            "test_group",
+            MockCache::new(),
+            getter,
+            CacheGroupConfig::default(),
+        );
+
+        group.set_peers(
+            Arc::new(StaticPicker {
+                url: "http://127.0.0.1:1".into(),
+            }),
+            Arc::new(CacheClient::new("http://127.0.0.1:1")),
+        );
+
+        // When: trigger one unreachable-peer fallback.
+        let _ = group.get("key1").await.unwrap();
+
+        // Then: the fallback path should emit a warning log.
+        assert!(
+            logs_contain("fallback"),
+            "an unreachable-peer fallback should log a warning containing 'fallback'"
+        );
     }
 }

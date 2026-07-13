@@ -3,23 +3,23 @@ use bytes::Bytes;
 use reqwest::Client;
 use std::time::Duration;
 
-// ===== 客户端错误类型 =====
+// ===== Client error type =====
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheClientError {
-    #[error("请求 Peer 失败: {0}")]
+    #[error("request to peer failed: {0}")]
     RequestFailed(#[from] reqwest::Error),
 
-    #[error("Peer 返回非成功状态码: {0}")]
+    #[error("peer returned non-success status code: {0}")]
     BadStatus(u16),
 
-    #[error("Peer 响应格式解析失败")]
+    #[error("failed to parse peer response")]
     ParseError,
 }
 
-// ===== HTTP 客户端 =====
+// ===== HTTP client =====
 
-// reqwest::Client 内部基于 Arc，clone 廉价；CacheClient 在多任务并发场景需可克隆
+// reqwest::Client is internally Arc-based, so cloning is cheap; CacheClient must be cloneable for concurrent multi-task use.
 #[derive(Clone)]
 pub struct CacheClient {
     base_url: String,
@@ -32,16 +32,24 @@ impl CacheClient {
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(3))
             .build()
-            .expect("构建 HTTP 客户端失败");
+            .expect("failed to build HTTP client");
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
         }
     }
 
-    /// 从 Peer 拉取缓存值
-    pub async fn get(&self, group: &str, key: &str) -> Result<Option<Bytes>, CacheClientError> {
-        let url = format!("{}/cache/{}/{}", self.base_url, group, key);
+    /// Fetches a cached value from the peer at the given `base_url`.
+    ///
+    /// Unlike [`get`](Self::get), this method accepts any `base_url`,
+    /// so it can target whichever peer the consistent hash selects; `get` uses the address bound at construction.
+    pub async fn get_from(
+        &self,
+        base_url: &str,
+        group: &str,
+        key: &str,
+    ) -> Result<Option<Bytes>, CacheClientError> {
+        let url = format!("{}/cache/{}/{}", base_url.trim_end_matches('/'), group, key);
 
         let response = self.http.get(&url).send().await?;
 
@@ -65,9 +73,14 @@ impl CacheClient {
             _ => Err(CacheClientError::ParseError),
         }
     }
+
+    /// Fetches a cached value from the peer bound at construction.
+    pub async fn get(&self, group: &str, key: &str) -> Result<Option<Bytes>, CacheClientError> {
+        self.get_from(&self.base_url, group, key).await
+    }
 }
 
-// ===== 测试 =====
+// ===== Tests =====
 
 #[cfg(test)]
 mod tests {
@@ -76,7 +89,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    // 辅助函数：在随机端口上启动真实 Server，返回 (客户端地址, Server 句柄)
+    // Helper: start a real server on a random port, returning (client URL, server handle).
     async fn start_test_server() -> (String, tokio::task::JoinHandle<()>) {
         let mut groups = HashMap::new();
         let group = MockCacheGroup::new();
@@ -98,7 +111,7 @@ mod tests {
         (url, handle)
     }
 
-    // 测试 1：正常请求 — 缓存命中时返回 Some(Bytes)
+    // Test 1: normal request — a cache hit returns Some(Bytes).
     #[tokio::test]
     async fn test_client_get_hit_returns_bytes() {
         let (url, _handle) = start_test_server().await;
@@ -109,7 +122,7 @@ mod tests {
         assert_eq!(result, Some(Bytes::from("value1")));
     }
 
-    // 测试 2：缓存未命中 — key 不存在时返回 Ok(None)
+    // Test 2: cache miss — a missing key returns Ok(None).
     #[tokio::test]
     async fn test_client_get_miss_returns_none() {
         let (url, _handle) = start_test_server().await;
@@ -120,10 +133,10 @@ mod tests {
         assert_eq!(result, None);
     }
 
-    // 测试 3：Peer 不可达 — 连接拒绝时应返回错误
+    // Test 3: unreachable peer — connection refused should return an error.
     #[tokio::test]
     async fn test_client_unreachable_peer_returns_error() {
-        // 使用一个确定没有服务运行的端口
+        // Use a port guaranteed to have no server listening.
         let client = CacheClient::new("http://127.0.0.1:1");
 
         let result = client.get("test_group", "key1").await;
@@ -131,7 +144,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // 测试 4：组不存在 — Server 返回 404，Client 应返回错误
+    // Test 4: unknown group — server returns 404, client should return an error.
     #[tokio::test]
     async fn test_client_unknown_group_returns_error() {
         let (url, _handle) = start_test_server().await;

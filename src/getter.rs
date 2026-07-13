@@ -21,7 +21,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
-    /// 测试用 Mock Getter
+    /// Mock getter for testing.
     struct MockGetter {
         data: std::collections::HashMap<String, Bytes>,
     }

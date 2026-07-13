@@ -4,11 +4,11 @@ use cache_rs::http::server::{CacheState, MockCacheGroup, build_router};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 在随机端口上启动 Server，返回客户端 URL
+/// Starts a server on a random port and returns the client URL.
 async fn start_server() -> String {
     let mut groups = HashMap::new();
 
-    // 预置数据
+    // Pre-populate data.
     let user_group = MockCacheGroup::new();
     user_group
         .put("alice", Bytes::from("{\"name\":\"Alice\",\"age\":30}"))
@@ -27,7 +27,7 @@ async fn start_server() -> String {
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("绑定端口失败");
+        .expect("failed to bind port");
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {
@@ -37,30 +37,42 @@ async fn start_server() -> String {
     format!("http://{}", addr)
 }
 
-/// 集成测试 1：完整的查询流程
+/// Integration test 1: the full query flow.
 #[tokio::test]
 async fn test_full_query_flow() {
     let url = start_server().await;
     let client = CacheClient::new(&url);
 
-    // 命中：查询 users 组中的 alice
-    let result = client.get("users", "alice").await.expect("请求应成功");
+    // Hit: query "alice" in the users group.
+    let result = client
+        .get("users", "alice")
+        .await
+        .expect("request should succeed");
     assert_eq!(result, Some(Bytes::from("{\"name\":\"Alice\",\"age\":30}")));
 
-    // 命中：查询 products 组中的 sku-001
-    let result = client.get("products", "sku-001").await.expect("请求应成功");
+    // Hit: query "sku-001" in the products group.
+    let result = client
+        .get("products", "sku-001")
+        .await
+        .expect("request should succeed");
     assert_eq!(result, Some(Bytes::from("Laptop")));
 
-    // 未命中：查询存在的组但不存在的 key
-    let result = client.get("users", "charlie").await.expect("请求应成功");
+    // Miss: query an existing group with a non-existent key.
+    let result = client
+        .get("users", "charlie")
+        .await
+        .expect("request should succeed");
     assert_eq!(result, None);
 
-    // 组不存在
+    // Group does not exist.
     let result = client.get("nonexistent", "key").await;
-    assert!(result.is_err(), "不存在的组应返回错误");
+    assert!(
+        result.is_err(),
+        "a non-existent group should return an error"
+    );
 }
 
-/// 集成测试 2：并发请求的正确性
+/// Integration test 2: correctness under concurrent requests.
 #[tokio::test]
 async fn test_concurrent_requests() {
     let url = start_server().await;
@@ -68,7 +80,7 @@ async fn test_concurrent_requests() {
 
     let mut handles = Vec::new();
 
-    // 同时发起 10 个请求
+    // Fire 10 requests concurrently.
     for i in 0..10 {
         let c = client.clone();
         let handle = tokio::spawn(async move {
@@ -80,6 +92,9 @@ async fn test_concurrent_requests() {
 
     for handle in handles {
         let result = handle.await.unwrap();
-        assert!(result.is_ok(), "所有请求都应成功（或返回有效错误）");
+        assert!(
+            result.is_ok(),
+            "all requests should succeed (or return a valid error)"
+        );
     }
 }

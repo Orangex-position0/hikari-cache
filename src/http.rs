@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod client;
 pub mod server;
 
-// 共享的响应类型，供 server 序列化和 client 反序列化使用
+// Shared response type: serialized by the server, deserialized by the client.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CacheResponse {
     pub value: Option<String>,

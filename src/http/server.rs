@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-// ===== 缓存值类型（模拟 CacheGroup） =====
+// ===== Cache value type (simulates CacheGroup) =====
 
-// 简化的缓存组接口，供 HTTP 层使用
-// TODO: 后续会替换为真正的 CacheGroup
+// Simplified cache group interface for the HTTP layer.
+// TODO: will be replaced with the real CacheGroup later.
 #[derive(Clone, Default)]
 pub struct MockCacheGroup {
     data: Arc<RwLock<HashMap<String, Bytes>>>,
@@ -37,16 +37,16 @@ impl MockCacheGroup {
     }
 }
 
-// ===== 共享状态 =====
+// ===== Shared state =====
 
 #[derive(Clone)]
 pub struct CacheState {
-    // group_name → CacheGroup 的映射
+    // group_name -> CacheGroup mapping.
     groups: Arc<RwLock<HashMap<String, Arc<MockCacheGroup>>>>,
 }
 
 impl CacheState {
-    // 用预置的 group 映射构造共享状态
+    // Build shared state from a pre-populated group mapping.
     pub fn new(groups: HashMap<String, Arc<MockCacheGroup>>) -> Self {
         Self {
             groups: Arc::new(RwLock::new(groups)),
@@ -75,7 +75,7 @@ pub async fn get_cache(
     }
 }
 
-// ===== 构建 Router =====
+// ===== Build the router =====
 
 pub fn build_router(state: CacheState) -> Router {
     Router::new()
@@ -83,27 +83,27 @@ pub fn build_router(state: CacheState) -> Router {
         .with_state(state)
 }
 
-// ===== 测试 =====
+// ===== Tests =====
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    // tower 仅声明在 dev-dependencies 中，ServiceExt::oneshot 用于在测试里驱动 Router
+    // tower is declared in dev-dependencies; ServiceExt::oneshot drives the router in tests.
     use tower::ServiceExt;
 
-    // 辅助函数：创建一个包含预置数据的 Router
+    // Helper: create a router pre-populated with test data.
     async fn setup_router() -> Router {
         let mut groups = HashMap::new();
 
-        // 创建 "user_profile" 组并预置数据
+        // Create the "user_profile" group and pre-populate data.
         let group = MockCacheGroup::new();
         group.put("123", Bytes::from("alice")).await;
         group.put("456", Bytes::from("bob")).await;
         groups.insert("user_profile".into(), Arc::new(group));
 
-        // 创建 "config" 组（空）
+        // Create the "config" group (empty).
         let config_group = MockCacheGroup::new();
         groups.insert("config".into(), Arc::new(config_group));
 
@@ -112,7 +112,7 @@ mod tests {
         build_router(state)
     }
 
-    // 测试 1：缓存命中 — 已存在的 key 应返回 200 和 hit 状态
+    // Test 1: cache hit — an existing key should return 200 with hit status.
     #[tokio::test]
     async fn test_cache_hit_returns_value_with_hit_status() {
         let app = setup_router().await;
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(resp.value, Some("alice".to_string()));
     }
 
-    // 测试 2：缓存未命中 — 组存在但 key 不存在
+    // Test 2: cache miss — group exists but the key does not.
     #[tokio::test]
     async fn test_cache_miss_returns_miss_status() {
         let app = setup_router().await;
@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(resp.value, None);
     }
 
-    // 测试 3：组不存在 — 应返回 404
+    // Test 3: unknown group — should return 404.
     #[tokio::test]
     async fn test_unknown_group_returns_not_found() {
         let app = setup_router().await;
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    // 测试 4：第二个组中的命中
+    // Test 4: hit in the second group.
     #[tokio::test]
     async fn test_hit_in_second_group() {
         let app = setup_router().await;
