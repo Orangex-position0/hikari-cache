@@ -1,20 +1,39 @@
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::RwLock;
 
-use crate::cache::ttl::TtlCache;
+use crate::cache::{
+    stats::{CacheStats, HotKeyTracker},
+    ttl::TtlCache,
+};
 
 pub mod lru;
+pub mod metrics;
 pub mod singleflight;
+pub mod stats;
 pub mod tiny_lfu;
 pub mod ttl;
+
+/// Default sliding-window size for hot-key detection.
+const DEFAULT_HOT_WINDOW: Duration = Duration::from_secs(10);
+/// A key is treated as "hot" once its in-window access count exceeds this threshold.
+const DEFAULT_HOT_THRESHOLD: u64 = 100;
+/// Refresh the hot-keys Gauge after this many gets, so the O(n) window scan
+/// stays amortized cheap instead of running on every single get.
+const HOT_KEY_SAMPLE_INTERVAL: u64 = 100;
 
 /// Concurrency safe cache wrapper around [`TtlCache`].
 ///
 /// use RwLock to wrapper [`TtlCache`] for concurrent access.
 pub struct ConcurrentCache<V> {
     inner: RwLock<TtlCache<V>>,
+    stats: CacheStats,
+    hot_tracker: HotKeyTracker,
+    /// Gets counted since the last hot-key Gauge refresh; sampled every
+    /// HOT_KEY_SAMPLE_INTERVAL accesses to bound the sampling cost.
+    access_since_sample: AtomicU64,
 }
 
 impl<V: Clone + Send + Sync> ConcurrentCache<V> {
@@ -22,6 +41,9 @@ impl<V: Clone + Send + Sync> ConcurrentCache<V> {
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: RwLock::new(TtlCache::new(capacity)),
+            stats: CacheStats::default(),
+            hot_tracker: HotKeyTracker::new(DEFAULT_HOT_WINDOW, DEFAULT_HOT_THRESHOLD),
+            access_since_sample: AtomicU64::new(0),
         }
     }
 
@@ -29,22 +51,82 @@ impl<V: Clone + Send + Sync> ConcurrentCache<V> {
     pub fn with_ttl(capacity: usize, default_ttl: Option<Duration>) -> Self {
         Self {
             inner: RwLock::new(TtlCache::with_ttl(capacity, default_ttl)),
+            stats: CacheStats::default(),
+            hot_tracker: HotKeyTracker::new(DEFAULT_HOT_WINDOW, DEFAULT_HOT_THRESHOLD),
+            access_since_sample: AtomicU64::new(0),
         }
     }
 
     /// get the value for the specified key (async read lock)
     pub async fn get(&self, key: &str) -> Option<V> {
-        self.inner.write().await.get(key)
+        let start = Instant::now();
+
+        let result = self.inner.write().await.get(key);
+
+        // Update hit/miss counters and the metrics exporter.
+        match &result {
+            Some(_) => {
+                self.stats.record_hit();
+                crate::cache::metrics::record_cache_hit();
+            }
+            None => {
+                self.stats.record_miss();
+                crate::cache::metrics::record_cache_miss();
+            }
+        }
+
+        // Track per-key access frequency for hot-key detection.
+        self.hot_tracker.record_access(key);
+
+        // Record this GET's latency on the latency histogram.
+        crate::cache::metrics::record_get_duration(start.elapsed());
+
+        // Throttled hot-key sampling: refreshing the Gauge scans every key's
+        // sliding window, so run it only every N accesses, not on every get.
+        if self
+            .access_since_sample
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(HOT_KEY_SAMPLE_INTERVAL)
+        {
+            self.refresh_hot_keys_gauge();
+        }
+
+        result
     }
 
     /// insert or update the value for the specified key (async write lock)
     pub async fn put(&self, key: &str, value: V) {
-        self.inner.write().await.put(key, value);
+        let evicted = self.inner.write().await.put(key, value);
+        self.record_eviction_if_any(evicted);
     }
 
     /// insert or update the value for the specified key with a custom TTL (async write lock)
     pub async fn put_with_ttl(&self, key: &str, value: V, ttl: Duration) {
-        self.inner.write().await.put_with_ttl(key, value, ttl);
+        let evicted = self.inner.write().await.put_with_ttl(key, value, ttl);
+        self.record_eviction_if_any(evicted);
+    }
+
+    /// Record a capacity-driven eviction on both the in-memory stats and the
+    /// metrics exporter. `evicted` carries the LRU victim returned by the
+    /// underlying cache when a new key pushes it over capacity.
+    fn record_eviction_if_any(&self, evicted: Option<V>) {
+        if evicted.is_some() {
+            self.stats.record_eviction();
+            crate::cache::metrics::record_cache_eviction("lru");
+        }
+    }
+
+    /// Number of keys currently classified as hot (in-window accesses >= threshold).
+    pub fn hot_keys_count(&self) -> usize {
+        self.hot_tracker.hot_keys_count()
+    }
+
+    /// Recompute the hot-key count and push it to the hot-keys Gauge.
+    /// Called on a throttled cadence from `get`; callers may also invoke it
+    /// directly to force an immediate refresh.
+    pub fn refresh_hot_keys_gauge(&self) {
+        let count = self.hot_keys_count() as u64;
+        crate::cache::metrics::update_hot_keys_count(count);
     }
 
     /// remove the entry for the specified key (async write lock)
@@ -123,5 +205,45 @@ mod tests {
         sleep(TokioDuration::from_millis(100)).await;
 
         assert!(cache.get("key").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn should_record_hit_and_miss_stats_on_get() {
+        let cache = ConcurrentCache::with_ttl(10, Some(TokioDuration::from_secs(60)));
+
+        cache.put("hit-key", 1).await;
+        // Hit: an existing key increments the hits counter.
+        assert!(cache.get("hit-key").await.is_some());
+        // Miss: an absent key increments the misses counter.
+        assert!(cache.get("missing-key").await.is_none());
+
+        assert_eq!(cache.stats.hits(), 1);
+        assert_eq!(cache.stats.misses(), 1);
+    }
+
+    #[tokio::test]
+    async fn should_record_eviction_when_capacity_exceeded() {
+        let cache = ConcurrentCache::with_ttl(2, Some(TokioDuration::from_secs(60)));
+
+        cache.put("a", 1).await;
+        cache.put("b", 2).await;
+        // Capacity is 2; a third distinct key evicts the LRU victim ("a").
+        cache.put("c", 3).await;
+
+        assert_eq!(cache.stats.evictions(), 1);
+    }
+
+    #[tokio::test]
+    async fn should_count_hot_key_after_repeated_gets() {
+        let cache = ConcurrentCache::with_ttl(10, Some(TokioDuration::from_secs(60)));
+        cache.put("hot", 1).await;
+
+        // Each get records an access for the key. DEFAULT_HOT_THRESHOLD is 100,
+        // so 101 gets push "hot" over the threshold and mark it as hot.
+        for _ in 0..101 {
+            let _ = cache.get("hot").await;
+        }
+
+        assert_eq!(cache.hot_keys_count(), 1);
     }
 }

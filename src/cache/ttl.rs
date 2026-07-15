@@ -54,13 +54,15 @@ impl<V: Clone> TtlCache<V> {
     }
 
     /// insert or update the value for the specified key using the default TTL
-    pub fn put(&mut self, key: &str, value: V) {
+    /// returns the value of the evicted LRU victim, if insertion triggered eviction
+    pub fn put(&mut self, key: &str, value: V) -> Option<V> {
         let ttl = self.default_ttl.unwrap_or(Duration::from_secs(3600));
-        self.put_with_ttl(key, value, ttl);
+        self.put_with_ttl(key, value, ttl)
     }
 
     /// insert or update the value for the specified key with a custom TTL
-    pub fn put_with_ttl(&mut self, key: &str, value: V, ttl: Duration) {
+    /// returns the value of the evicted LRU victim, if insertion triggered eviction
+    pub fn put_with_ttl(&mut self, key: &str, value: V, ttl: Duration) -> Option<V> {
         let jittered_ttl = Self::apply_jitter(ttl);
         let expires_at = TokioInstant::now() + jittered_ttl;
 
@@ -69,7 +71,10 @@ impl<V: Clone> TtlCache<V> {
             expires_at: Some(expires_at),
         };
 
-        self.inner.put(key.to_string(), entry);
+        // Forward the underlying LRU victim (if any) so callers can observe evictions.
+        self.inner
+            .put(key.to_string(), entry)
+            .map(|(_, evicted)| evicted.value)
     }
 
     /// remove the entry for the specified key

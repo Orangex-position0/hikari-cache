@@ -7,8 +7,9 @@ use axum::{
     routing::get,
 };
 use bytes::Bytes;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 
 // ===== Cache value type (simulates CacheGroup) =====
@@ -77,9 +78,37 @@ pub async fn get_cache(
 
 // ===== Build the router =====
 
+// The Prometheus recorder is a process-global singleton: install_recorder may
+// succeed only once, so build_router cannot reinstall it on every call — tests
+// build many routers and would otherwise race on the global recorder. The handle
+// is therefore installed lazily once and shared across all routers.
+static RECORDER_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+fn prometheus_handle() -> PrometheusHandle {
+    RECORDER_HANDLE
+        .get_or_init(|| {
+            let handle = PrometheusBuilder::new()
+                .install_recorder()
+                .expect("failed to install Prometheus recorder");
+            // Descriptions must be registered after the recorder is installed,
+            // otherwise the exporter renders nothing.
+            crate::cache::metrics::describe_metrics();
+            handle
+        })
+        .clone()
+}
+
 pub fn build_router(state: CacheState) -> Router {
+    let recorder = prometheus_handle();
+
     Router::new()
         .route("/cache/{group}/{key}", get(get_cache))
+        // Render on every request so /metrics reflects the latest recordings;
+        // evaluating render() here would freeze the (then-empty) output.
+        .route(
+            "/metrics",
+            get(move || std::future::ready(recorder.render())),
+        )
         .with_state(state)
 }
 
@@ -206,5 +235,37 @@ mod tests {
 
         assert_eq!(resp.status, "hit");
         assert_eq!(resp.value, Some("bob".to_string()));
+    }
+
+    // Test 5: /metrics endpoint renders Prometheus exposition format.
+    #[tokio::test]
+    async fn test_metrics_endpoint_returns_prometheus_format() {
+        let app = setup_router().await;
+
+        // Record one hit so the exporter has a metric to render; without this
+        // the recorder stays empty and /metrics returns no metric lines.
+        crate::cache::metrics::record_cache_hit();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        // The exposition format emits one line per recorded metric.
+        assert!(
+            text.contains("oxide_cache_hits_total"),
+            "/metrics should expose the cache hit counter, got: {text}"
+        );
     }
 }

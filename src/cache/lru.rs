@@ -60,13 +60,14 @@ where
 
     /// Insert or update the value for the specified key
     /// When capacity is full, evict the entry at the tail (least recently used)
-    pub fn put(&mut self, key: K, value: V) {
+    /// and return the evicted key-value pair; return None otherwise.
+    pub fn put(&mut self, key: K, value: V) -> Option<(K, V)> {
         // key exists, update value and move to head
         if let Some(&idx) = self.map.get(&key) {
             self.nodes[idx].value = Some(value);
             self.detach(idx);
             self.push_front(idx);
-            return;
+            return None;
         }
 
         // key doesn't exist, create new entry
@@ -78,10 +79,18 @@ where
             && let Some(tail_idx) = self.tail
         {
             let tail_key = self.nodes[tail_idx].key.clone();
+            // An evicted victim is a live entry, so its value is always Some.
+            let tail_value = self.nodes[tail_idx]
+                .value
+                .take()
+                .expect("evicted node must hold a value");
             self.detach(tail_idx);
             self.map.remove(&tail_key);
             self.free_list.push(tail_idx);
+            return Some((tail_key, tail_value));
         }
+
+        None
     }
 
     /// Remove the entry for the specified key
