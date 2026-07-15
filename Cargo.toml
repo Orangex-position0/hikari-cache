@@ -20,3 +20,9 @@ tracing = "0.1"
 proptest = { version = "1", features = ["attr-macro"] }
 tower = { version = "0.4", features = ["util"] }
 tracing-test = "0.2"
+criterion = { version = "0.5", features = ["html_reports"] }
+rand_distr = "0.4"
+
+[[bench]]
+name = "cache_bench"
+harness = false

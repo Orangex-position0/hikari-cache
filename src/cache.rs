@@ -7,6 +7,7 @@ use crate::cache::ttl::TtlCache;
 
 pub mod lru;
 pub mod singleflight;
+pub mod tiny_lfu;
 pub mod ttl;
 
 /// Concurrency safe cache wrapper around [`TtlCache`].
