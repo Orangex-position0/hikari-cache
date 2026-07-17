@@ -5,8 +5,15 @@
 proptest-regressions/
 # documentation and learning materials (not tracked)
 /lessons/
-/docs/
 /assets/
 /openspec/
 # all markdown files
-*.md
+MISSION.md
+NOTES.md
+RESOURCES.md
+learning-records/
+docs/groupcache-reference.md
+docs/interview-questions.md
+docs/roadmap.md
+docs/design/
+.claude/
