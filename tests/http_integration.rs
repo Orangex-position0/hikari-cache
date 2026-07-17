@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use cache_rs::http::client::CacheClient;
-use cache_rs::http::server::{CacheState, MockCacheGroup, build_router};
+use hikari_cache::http::client::CacheClient;
+use hikari_cache::http::server::{CacheState, MockCacheGroup, build_router};
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use cache_rs::cache::{Cache, CacheEntry};
-use cache_rs::consistent_hash::ConsistentHash;
-use cache_rs::error::CacheError;
-use cache_rs::getter::Getter;
-use cache_rs::group::{CacheGroup, CacheGroupConfig};
-use cache_rs::http::client::CacheClient;
-use cache_rs::http::server::{CacheState, MockCacheGroup, build_router};
-use cache_rs::peer::http_picker::HttpPeerPicker;
+use hikari_cache::cache::{Cache, CacheEntry};
+use hikari_cache::consistent_hash::ConsistentHash;
+use hikari_cache::error::CacheError;
+use hikari_cache::getter::Getter;
+use hikari_cache::group::{CacheGroup, CacheGroupConfig};
+use hikari_cache::http::client::CacheClient;
+use hikari_cache::http::server::{CacheState, MockCacheGroup, build_router};
+use hikari_cache::peer::http_picker::HttpPeerPicker;
 
 /// Group name and virtual-node count (must match the client's HttpPeerPicker so the hash ring is identical).
 const GROUP: &str = "dist";

@@ -5,8 +5,8 @@
 //! driven by the SAME fixed-seed Zipf key sequence, and we assert the
 //! frequency-aware policy retains a strictly higher hit rate.
 
-use cache_rs::cache::lru::LruCache;
-use cache_rs::cache::tiny_lfu::TinyLfuCache;
+use hikari_cache::cache::lru::LruCache;
+use hikari_cache::cache::tiny_lfu::TinyLfuCache;
 use rand::SeedableRng;
 use rand::distributions::Distribution;
 use rand::rngs::StdRng;
