@@ -1,0 +1,7 @@
+# Normalize all text files to LF line endings.
+# With core.autocrlf=true on Windows, CRLF/LF drift between the working tree
+# and the index trips stash-based pre-commit hooks (e.g. prek), producing
+# spurious "unstaged changes" / "files modified by hook" rollback failures.
+# text=auto lets git detect text vs binary; eol=lf pins text files to LF so
+# the working tree matches the index and stash no longer sees phantom diffs.
+* text=auto eol=lf
