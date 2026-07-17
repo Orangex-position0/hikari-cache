@@ -9,9 +9,9 @@
 //!
 //! Run with: `cargo bench` (writes HTML reports under target/criterion/).
 
-use cache_rs::cache::lru::LruCache;
-use cache_rs::cache::tiny_lfu::TinyLfuCache;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use hikari_cache::cache::lru::LruCache;
+use hikari_cache::cache::tiny_lfu::TinyLfuCache;
 
 /// Entries pre-loaded into each cache before timing.
 const WARMUP_ENTRIES: usize = 1_000;
@@ -97,5 +97,57 @@ fn bench_put_full(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_get_hit, bench_put_full);
+/// Measure latency of a 9:1 read/write mix on a warmed cache.
+///
+/// Every 10th operation writes a fresh key (exercising admission/eviction);
+/// the other nine read the same hot key (a guaranteed hit). This models a
+/// read-heavy workload where writes still occur often enough to keep the
+/// eviction policy active. Fresh keys are pre-generated so only `clone`
+/// (not `format!`) runs inside the timed loop, keeping allocation noise
+/// identical across both arms.
+fn bench_mixed_rw(c: &mut Criterion) {
+    let read_key = String::from("key-42");
+    let value = String::from("value");
+    // Fresh keys past the warmed range, cycled to bound allocation.
+    let fresh_keys: Vec<String> = (WARMUP_ENTRIES..2 * WARMUP_ENTRIES)
+        .map(|i| format!("key-{}", i))
+        .collect();
+
+    let mut group = c.benchmark_group("mixed_rw");
+
+    group.bench_function("lru", |b| {
+        let mut cache = warmed_lru();
+        let mut idx = 0usize;
+        b.iter(|| {
+            // 9 reads then 1 write, cycled — a 10% write ratio.
+            let is_write = idx % 10 == 9;
+            idx = idx.wrapping_add(1);
+            if is_write {
+                let key = &fresh_keys[idx % fresh_keys.len()];
+                cache.put(key.clone(), value.clone());
+            } else {
+                black_box(cache.get(black_box(&read_key)).is_some());
+            }
+        });
+    });
+
+    group.bench_function("w_tinylfu", |b| {
+        let mut cache = warmed_tinylfu();
+        let mut idx = 0usize;
+        b.iter(|| {
+            let is_write = idx % 10 == 9;
+            idx = idx.wrapping_add(1);
+            if is_write {
+                let key = &fresh_keys[idx % fresh_keys.len()];
+                cache.put(key.clone(), value.clone(), ENTRY_SIZE);
+            } else {
+                black_box(cache.get(black_box(&read_key)).is_some());
+            }
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_get_hit, bench_put_full, bench_mixed_rw);
 criterion_main!(benches);
