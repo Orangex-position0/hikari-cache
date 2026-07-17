@@ -264,7 +264,7 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         // The exposition format emits one line per recorded metric.
         assert!(
-            text.contains("oxide_cache_hits_total"),
+            text.contains("hikari_cache_hits_total"),
             "/metrics should expose the cache hit counter, got: {text}"
         );
     }
