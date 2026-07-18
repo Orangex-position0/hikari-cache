@@ -1,26 +1,36 @@
+mod common;
+
 use bytes::Bytes;
 use hikari_cache::http::client::CacheClient;
-use hikari_cache::http::server::{CacheState, MockCacheGroup, build_router};
+use hikari_cache::http::server::{CacheState, ServerCacheGroup, build_router};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Builds a real CacheGroup pre-populated with the supplied (key, value) pairs.
+fn make_populated_group(name: &str, entries: Vec<(&str, &str)>) -> Arc<ServerCacheGroup> {
+    let mut map = HashMap::new();
+    for (k, v) in entries {
+        map.insert(k.to_string(), Bytes::from(v.to_string()));
+    }
+    common::make_group(name, Arc::new(Mutex::new(map)))
+}
 
 /// Starts a server on a random port and returns the client URL.
 async fn start_server() -> String {
     let mut groups = HashMap::new();
 
-    // Pre-populate data.
-    let user_group = MockCacheGroup::new();
-    user_group
-        .put("alice", Bytes::from("{\"name\":\"Alice\",\"age\":30}"))
-        .await;
-    user_group
-        .put("bob", Bytes::from("{\"name\":\"Bob\",\"age\":25}"))
-        .await;
-    groups.insert("users".into(), Arc::new(user_group));
+    // Pre-populate data via the getter-backed map.
+    let user_group = make_populated_group(
+        "users",
+        vec![
+            ("alice", "{\"name\":\"Alice\",\"age\":30}"),
+            ("bob", "{\"name\":\"Bob\",\"age\":25}"),
+        ],
+    );
+    groups.insert("users".into(), user_group);
 
-    let product_group = MockCacheGroup::new();
-    product_group.put("sku-001", Bytes::from("Laptop")).await;
-    groups.insert("products".into(), Arc::new(product_group));
+    let product_group = make_populated_group("products", vec![("sku-001", "Laptop")]);
+    groups.insert("products".into(), product_group);
 
     let state = CacheState::new(groups);
 

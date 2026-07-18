@@ -1,6 +1,4 @@
-use std::time::Duration;
-
-use tokio::time::Instant as TokioInstant;
+use std::time::{Duration, Instant};
 
 use crate::cache::lru::LruCache;
 
@@ -8,7 +6,7 @@ use crate::cache::lru::LruCache;
 struct TtlEntry<V> {
     value: V,
     /// `None` means the entry never expires.
-    expires_at: Option<TokioInstant>,
+    expires_at: Option<Instant>,
 }
 
 /// A LRU cache that stores entries with a time-to-live (TTL) duration.
@@ -32,9 +30,9 @@ impl<V: Clone> TtlCache<V> {
         }
     }
 
-    /// get the value for the specified key
+    /// get the value and its expiry for the specified key
     /// if the entry has expired, automatically remove it and return None
-    pub fn get(&mut self, key: &str) -> Option<V> {
+    pub fn get(&mut self, key: &str) -> Option<(V, Instant)> {
         // extract needed data from the entry to release the immutable borrow on self.inner
         // otherwise the subsequent mutable borrow in self.inner.remove(key) would conflict
         let (expires_at, value) = {
@@ -42,15 +40,20 @@ impl<V: Clone> TtlCache<V> {
             (entry.expires_at, entry.value.clone())
         };
 
-        if let Some(exp) = expires_at
-            && TokioInstant::now() >= exp
-        {
+        // never-expire entries (expires_at == None) are never produced by the
+        // public API: put_with_ttl always sets Some. ponytail: keep the
+        // (V, Instant) contract with a far-future sentinel deadline; switch to
+        // Option<Instant> if a real never-expire use case appears.
+        let expire_at =
+            expires_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
+
+        if Instant::now() >= expire_at {
             // entry has expired, remove and return None
             self.inner.remove(key);
             return None;
         }
 
-        Some(value)
+        Some((value, expire_at))
     }
 
     /// insert or update the value for the specified key using the default TTL
@@ -64,7 +67,7 @@ impl<V: Clone> TtlCache<V> {
     /// returns the value of the evicted LRU victim, if insertion triggered eviction
     pub fn put_with_ttl(&mut self, key: &str, value: V, ttl: Duration) -> Option<V> {
         let jittered_ttl = Self::apply_jitter(ttl);
-        let expires_at = TokioInstant::now() + jittered_ttl;
+        let expires_at = Instant::now() + jittered_ttl;
 
         let entry = TtlEntry {
             value,
@@ -122,7 +125,7 @@ mod tests {
     async fn should_insert_and_retrieve_value() {
         let mut cache = TtlCache::new(10);
         cache.put("key", "value".to_string());
-        assert_eq!(cache.get("key"), Some("value".to_string()));
+        assert_eq!(cache.get("key").map(|(v, _)| v), Some("value".to_string()));
     }
 
     #[tokio::test]
@@ -156,7 +159,7 @@ mod tests {
         // wait a short time, but less than the TTL
         sleep(TokioDuration::from_millis(10)).await;
 
-        assert_eq!(cache.get("key"), Some("value".to_string()));
+        assert_eq!(cache.get("key").map(|(v, _)| v), Some("value".to_string()));
     }
 
     #[tokio::test]
@@ -164,7 +167,7 @@ mod tests {
         // when default_ttl is None, entries never expire
         let mut cache = TtlCache::with_ttl(10, None);
         cache.put("key", "value".to_string());
-        assert_eq!(cache.get("key"), Some("value".to_string()));
+        assert_eq!(cache.get("key").map(|(v, _)| v), Some("value".to_string()));
     }
 
     #[tokio::test]
@@ -185,7 +188,7 @@ mod tests {
         // short has expired
         assert!(cache.get("short").is_none());
         // long has not expired yet
-        assert_eq!(cache.get("long"), Some("value".to_string()));
+        assert_eq!(cache.get("long").map(|(v, _)| v), Some("value".to_string()));
     }
 
     #[tokio::test]
@@ -215,8 +218,8 @@ mod tests {
         cache.put("c", 3); // capacity full, should evict "a" (least recently used)
 
         assert!(cache.get("a").is_none());
-        assert_eq!(cache.get("b"), Some(2));
-        assert_eq!(cache.get("c"), Some(3));
+        assert_eq!(cache.get("b").map(|(v, _)| v), Some(2));
+        assert_eq!(cache.get("c").map(|(v, _)| v), Some(3));
     }
 
     proptest! {
@@ -236,7 +239,7 @@ mod tests {
             // verify: cached value should match the last put value for each key
             // search in reverse to find the last put value (duplicate keys overwrite)
             for key in &keys {
-                if let Some(got) = cache.get(key) {
+                if let Some((got, _)) = cache.get(key) {
                     let last_val = keys.iter().enumerate()
                         .rev()
                         .filter(|(_, k)| *k == key)

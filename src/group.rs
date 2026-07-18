@@ -8,7 +8,6 @@ use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::RwLock;
 
 /// Cache group configuration.
 #[derive(Clone)]
@@ -34,7 +33,7 @@ impl Default for CacheGroupConfig {
 /// Cache group — the core orchestration component.
 pub struct CacheGroup<C: Cache> {
     name: String,
-    cache: Arc<tokio::sync::RwLock<C>>,
+    cache: Arc<C>,
     getter: Arc<dyn Getter>,
     singleflight: SingleFlight<Option<Bytes>, CacheError>,
     config: CacheGroupConfig,
@@ -74,7 +73,7 @@ impl<C: Cache + 'static> CacheGroup<C> {
     ) -> Self {
         Self {
             name: name.into(),
-            cache: Arc::new(RwLock::new(cache)),
+            cache: Arc::new(cache),
             getter,
             singleflight: SingleFlight::new(),
             config,
@@ -85,28 +84,23 @@ impl<C: Cache + 'static> CacheGroup<C> {
 
     /// get cache by key
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>, CacheError> {
-        // 1. read lock and get cache
-        {
-            let cache = self.cache.read().await;
-            if let Some(entry) = cache.get(key) {
-                let now = Instant::now();
-                let ttl_remaining = entry.expire_at.saturating_duration_since(now);
+        // 1. get from cache; a hit means the backend already confirmed the entry
+        //    has not expired (TTL is owned by the backend, which lazily purges).
+        if let Some(entry) = self.cache.get(key).await {
+            let now = Instant::now();
+            let ttl_remaining = entry.expire_at.saturating_duration_since(now);
+            let refresh_threshold = self
+                .config
+                .cache_ttl
+                .saturating_sub(self.config.refresh_ahead_window);
+            let elapsed = self.config.cache_ttl.saturating_sub(ttl_remaining);
 
-                if ttl_remaining > Duration::ZERO {
-                    let refresh_threshold = self
-                        .config
-                        .cache_ttl
-                        .saturating_sub(self.config.refresh_ahead_window);
-                    let elapsed = self.config.cache_ttl.saturating_sub(ttl_remaining);
-
-                    if elapsed >= refresh_threshold && entry.value.is_some() {
-                        // Within the refresh-ahead window, trigger an async refresh.
-                        self.spawn_refresh(key.to_string());
-                    }
-
-                    return Ok(entry.value);
-                }
+            if elapsed >= refresh_threshold && entry.value.is_some() {
+                // Within the refresh-ahead window, trigger an async refresh.
+                self.spawn_refresh(key.to_string());
             }
+
+            return Ok(entry.value);
         }
 
         // 2. Cache miss: singleflight coalesces the load (try the peer first, fall back to the local getter).
@@ -129,8 +123,7 @@ impl<C: Cache + 'static> CacheGroup<C> {
                     Some(_) => this.config.cache_ttl,
                     None => this.config.null_cache_ttl,
                 };
-                let cache = this.cache.write().await;
-                cache.set(key, value.clone(), ttl);
+                this.cache.set(key, value.clone(), ttl).await;
                 Ok(value)
             })
             .await
@@ -184,8 +177,7 @@ impl<C: Cache + 'static> CacheGroup<C> {
                     Some(_) => cache_ttl,
                     None => null_cache_ttl,
                 };
-                let cache = cache.write().await;
-                cache.set(&key, value, ttl);
+                cache.set(&key, value, ttl).await;
             }
         });
     }
@@ -199,7 +191,7 @@ impl<C: Cache + 'static> CacheGroup<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::{Cache, CacheEntry};
+    use crate::cache::ConcurrentCache;
     use crate::getter::Getter;
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -207,40 +199,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
-
-    /// Mock cache for testing (HashMap-backed).
-    struct MockCache {
-        data: std::sync::RwLock<HashMap<String, (Option<Bytes>, Instant)>>,
-    }
-
-    impl MockCache {
-        fn new() -> Self {
-            Self {
-                data: std::sync::RwLock::new(HashMap::new()),
-            }
-        }
-    }
-
-    impl Cache for MockCache {
-        fn get(&self, key: &str) -> Option<CacheEntry> {
-            let data = self.data.read().unwrap();
-            data.get(key).and_then(|(value, expire_at)| {
-                if Instant::now() < *expire_at {
-                    Some(CacheEntry {
-                        value: value.clone(),
-                        expire_at: *expire_at,
-                    })
-                } else {
-                    None
-                }
-            })
-        }
-
-        fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration) {
-            let mut data = self.data.write().unwrap();
-            data.insert(key.to_string(), (value, Instant::now() + ttl));
-        }
-    }
 
     /// Mock getter for testing.
     struct MockGetter {
@@ -279,7 +237,7 @@ mod tests {
     /// Creates a CacheGroup for testing, returning (group, getter) so call_count can be verified.
     fn create_test_group(
         cache_data: HashMap<String, Bytes>,
-    ) -> (CacheGroup<MockCache>, Arc<MockGetter>) {
+    ) -> (CacheGroup<ConcurrentCache<Option<Bytes>>>, Arc<MockGetter>) {
         create_test_group_with_config(cache_data, CacheGroupConfig::default())
     }
 
@@ -287,8 +245,8 @@ mod tests {
     fn create_test_group_with_config(
         cache_data: HashMap<String, Bytes>,
         config: CacheGroupConfig,
-    ) -> (CacheGroup<MockCache>, Arc<MockGetter>) {
-        let cache = MockCache::new();
+    ) -> (CacheGroup<ConcurrentCache<Option<Bytes>>>, Arc<MockGetter>) {
+        let cache = ConcurrentCache::new(1000);
         let getter = Arc::new(MockGetter::new(cache_data));
         let group = CacheGroup::new("test", cache, getter.clone(), config);
         (group, getter)
@@ -363,7 +321,7 @@ mod tests {
             }
         }
 
-        let cache = MockCache::new();
+        let cache = ConcurrentCache::new(1000);
         let getter = Arc::new(FailGetter);
         let config = CacheGroupConfig::default();
         let group = CacheGroup::new("fail_test", cache, getter, config);
@@ -389,7 +347,7 @@ mod tests {
             }
         }
 
-        let cache = MockCache::new();
+        let cache = ConcurrentCache::new(1000);
         let getter = Arc::new(SlowFailGetter {
             call_count: AtomicUsize::new(0),
         });
@@ -427,7 +385,7 @@ mod tests {
             }
         }
 
-        let cache = MockCache::new();
+        let cache = ConcurrentCache::new(1000);
         let getter = Arc::new(CountingFailGetter {
             call_count: AtomicUsize::new(0),
         });
@@ -569,13 +527,19 @@ mod tests {
 
     #[tokio::test]
     async fn should_fetch_from_peer_on_cache_miss() {
-        use crate::http::server::{CacheState, MockCacheGroup, build_router};
+        use crate::http::server::{CacheState, ServerCacheGroup, build_router};
 
-        // Given: start a mock peer server and pre-populate key1=value1 in test_group.
+        // Given: start a peer server backed by a real CacheGroup whose getter serves key1=value1.
+        let mut peer_data = HashMap::new();
+        peer_data.insert("key1".to_string(), Bytes::from("value1"));
+        let peer_group: Arc<ServerCacheGroup> = Arc::new(CacheGroup::new(
+            "test_group",
+            ConcurrentCache::new(1000),
+            Arc::new(MockGetter::new(peer_data)),
+            CacheGroupConfig::default(),
+        ));
         let mut groups = HashMap::new();
-        let peer_group = MockCacheGroup::new();
-        peer_group.put("key1", Bytes::from("value1")).await;
-        groups.insert("test_group".to_string(), Arc::new(peer_group));
+        groups.insert("test_group".to_string(), peer_group);
         let app = build_router(CacheState::new(groups));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_url = format!("http://{}", listener.local_addr().unwrap());
@@ -587,7 +551,7 @@ mod tests {
         let getter = Arc::new(MockGetter::new(HashMap::new()));
         let mut group = CacheGroup::new(
             "test_group",
-            MockCache::new(),
+            ConcurrentCache::new(1000),
             getter.clone(),
             CacheGroupConfig::default(),
         );
@@ -620,7 +584,7 @@ mod tests {
         let getter = Arc::new(MockGetter::new(data));
         let mut group = CacheGroup::new(
             "test_group",
-            MockCache::new(),
+            ConcurrentCache::new(1000),
             getter.clone(),
             CacheGroupConfig::default(),
         );
@@ -653,7 +617,7 @@ mod tests {
         let getter = Arc::new(MockGetter::new(data));
         let mut group = CacheGroup::new(
             "test_group",
-            MockCache::new(),
+            ConcurrentCache::new(1000),
             getter,
             CacheGroupConfig::default(),
         );

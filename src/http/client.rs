@@ -85,17 +85,46 @@ impl CacheClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::server::{CacheState, MockCacheGroup, build_router};
+    use crate::cache::ConcurrentCache;
+    use crate::error::CacheError;
+    use crate::getter::Getter;
+    use crate::group::{CacheGroup, CacheGroupConfig};
+    use crate::http::server::{CacheState, ServerCacheGroup, build_router};
+    use async_trait::async_trait;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    // In-test data source backing the real CacheGroup, like a Getter over a DB.
+    struct MockGetter {
+        data: HashMap<String, Bytes>,
+    }
+
+    #[async_trait]
+    impl Getter for MockGetter {
+        async fn get(&self, key: &str) -> Result<Option<Bytes>, CacheError> {
+            Ok(self.data.get(key).cloned())
+        }
+    }
+
+    // Builds a real CacheGroup serving the supplied (key, value) pairs from its getter.
+    fn make_group(data: Vec<(&str, &str)>) -> Arc<ServerCacheGroup> {
+        let mut map = HashMap::new();
+        for (k, v) in data {
+            map.insert(k.to_string(), Bytes::from(v.to_string()));
+        }
+        Arc::new(CacheGroup::new(
+            "test_group",
+            ConcurrentCache::new(100),
+            Arc::new(MockGetter { data: map }),
+            CacheGroupConfig::default(),
+        ))
+    }
 
     // Helper: start a real server on a random port, returning (client URL, server handle).
     async fn start_test_server() -> (String, tokio::task::JoinHandle<()>) {
         let mut groups = HashMap::new();
-        let group = MockCacheGroup::new();
-        group.put("key1", Bytes::from("value1")).await;
-        group.put("key2", Bytes::from("value2")).await;
-        groups.insert("test_group".into(), Arc::new(group));
+        let group = make_group(vec![("key1", "value1"), ("key2", "value2")]);
+        groups.insert("test_group".into(), group);
 
         let state = CacheState::new(groups);
 

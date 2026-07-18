@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::RwLock;
 
@@ -57,8 +58,8 @@ impl<V: Clone + Send + Sync> ConcurrentCache<V> {
         }
     }
 
-    /// get the value for the specified key (async read lock)
-    pub async fn get(&self, key: &str) -> Option<V> {
+    /// get the value and its expiry for the specified key (async write lock for lazy expiry)
+    pub async fn get_with_expiry(&self, key: &str) -> Option<(V, Instant)> {
         let start = Instant::now();
 
         let result = self.inner.write().await.get(key);
@@ -92,6 +93,11 @@ impl<V: Clone + Send + Sync> ConcurrentCache<V> {
         }
 
         result
+    }
+
+    /// get the value for the specified key (async read lock)
+    pub async fn get(&self, key: &str) -> Option<V> {
+        self.get_with_expiry(key).await.map(|(v, _)| v)
     }
 
     /// insert or update the value for the specified key (async write lock)
@@ -147,15 +153,34 @@ impl<V: Clone + Send + Sync> ConcurrentCache<V> {
 
 pub struct CacheEntry {
     pub value: Option<Bytes>,
-    pub expire_at: std::time::Instant,
+    pub expire_at: Instant,
 }
 
-/// Abstraction for a cache
+/// Abstraction for a cache backend used by [`crate::group::CacheGroup`].
+#[async_trait]
 pub trait Cache: Send + Sync {
     /// get cache
-    fn get(&self, key: &str) -> Option<CacheEntry>;
+    async fn get(&self, key: &str) -> Option<CacheEntry>;
     /// set cache
-    fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration);
+    async fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration);
+}
+
+/// `ConcurrentCache<Option<Bytes>>` is the production cache backend for `CacheGroup`.
+///
+/// The value is `Option<Bytes>` so a cache miss can be stored as `None` (null cache, used by
+/// `CacheGroup` to prevent cache penetration); `get` forwards the stored value verbatim into
+/// `CacheEntry.value`.
+#[async_trait]
+impl Cache for ConcurrentCache<Option<Bytes>> {
+    async fn get(&self, key: &str) -> Option<CacheEntry> {
+        self.get_with_expiry(key)
+            .await
+            .map(|(value, expire_at)| CacheEntry { value, expire_at })
+    }
+
+    async fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration) {
+        self.put_with_ttl(key, value, ttl).await;
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +270,78 @@ mod tests {
         }
 
         assert_eq!(cache.hot_keys_count(), 1);
+    }
+
+    // ---- Cache trait contract tests for ConcurrentCache<Option<Bytes>> ----
+    //
+    // ConcurrentCache also has inherent `get`/`put`; route through `&dyn Cache` to
+    // exercise the trait impl (the contract CacheGroup depends on), not the inherent methods.
+
+    #[tokio::test]
+    async fn should_roundtrip_value_through_cache_trait() {
+        let cache: ConcurrentCache<Option<Bytes>> = ConcurrentCache::new(10);
+        let backend: &dyn Cache = &cache;
+
+        backend
+            .set("k", Some(Bytes::from("v")), Duration::from_secs(60))
+            .await;
+
+        let entry = backend
+            .get("k")
+            .await
+            .expect("entry should exist after set");
+        assert_eq!(entry.value, Some(Bytes::from("v")));
+    }
+
+    #[tokio::test]
+    async fn should_return_none_after_ttl_expires_via_trait() {
+        let cache: ConcurrentCache<Option<Bytes>> = ConcurrentCache::new(10);
+        let backend: &dyn Cache = &cache;
+
+        backend
+            .set("k", Some(Bytes::from("v")), Duration::from_millis(50))
+            .await;
+
+        sleep(Duration::from_millis(100)).await;
+
+        assert!(backend.get("k").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn should_expose_expire_at_within_ttl_for_refresh_ahead() {
+        let cache: ConcurrentCache<Option<Bytes>> = ConcurrentCache::new(10);
+        let backend: &dyn Cache = &cache;
+
+        backend
+            .set("k", Some(Bytes::from("v")), Duration::from_secs(60))
+            .await;
+
+        let entry = backend.get("k").await.expect("entry should exist");
+        let remaining = entry.expire_at.saturating_duration_since(Instant::now());
+
+        // ttl is 60s with ±10% jitter and the entry was just set, so the remaining
+        // TTL exposed via CacheEntry.expire_at must sit in the jitter band — this
+        // is what CacheGroup consumes to drive refresh-ahead.
+        assert!(
+            remaining > Duration::from_secs(50) && remaining < Duration::from_secs(70),
+            "remaining ttl should be in the ±10% jitter band, got {:?}",
+            remaining
+        );
+    }
+
+    #[tokio::test]
+    async fn should_record_hit_and_miss_on_trait_get() {
+        let cache: ConcurrentCache<Option<Bytes>> = ConcurrentCache::new(10);
+        let backend: &dyn Cache = &cache;
+
+        backend
+            .set("hit", Some(Bytes::from("v")), Duration::from_secs(60))
+            .await;
+
+        assert!(backend.get("hit").await.is_some());
+        assert!(backend.get("miss").await.is_none());
+
+        assert_eq!(cache.stats.hits(), 1);
+        assert_eq!(cache.stats.misses(), 1);
     }
 }

@@ -1,70 +1,33 @@
 //! End-to-end integration test: multi-node consistent hashing + peer fetch.
 //!
-//! The HTTP server (`build_router`) still uses `MockCacheGroup` (see the TODO at the top of
-//! `server.rs`; it is not yet wired to the real `CacheGroup`). This test therefore uses
-//! `MockCacheGroup` as the peer nodes and a real `CacheGroup` as the client, verifying that the
-//! client routes to the correct owner peer via `HttpPeerPicker` + `ConsistentHash` and fetches the
-//! value over HTTP. Once the server is wired to the real `CacheGroup`, this can be upgraded to a
-//! fully real node-to-node end-to-end test.
+//! Every node — peers and the client — runs a real `CacheGroup` backed by
+//! `ConcurrentCache<Option<Bytes>>`. Peer data comes from a shared in-memory
+//! getter (`common::SharedGetter`) rather than a mock cache, so the full
+//! server -> CacheGroup -> getter -> HTTP path is exercised end to end.
+
+mod common;
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use hikari_cache::cache::{Cache, CacheEntry};
+use hikari_cache::cache::ConcurrentCache;
 use hikari_cache::consistent_hash::ConsistentHash;
 use hikari_cache::error::CacheError;
 use hikari_cache::getter::Getter;
 use hikari_cache::group::{CacheGroup, CacheGroupConfig};
 use hikari_cache::http::client::CacheClient;
-use hikari_cache::http::server::{CacheState, MockCacheGroup, build_router};
+use hikari_cache::http::server::{CacheState, build_router};
 use hikari_cache::peer::http_picker::HttpPeerPicker;
 
 /// Group name and virtual-node count (must match the client's HttpPeerPicker so the hash ring is identical).
 const GROUP: &str = "dist";
 const REPLICAS: usize = 50;
 
-/// Local cache for testing: a HashMap-backed implementation of the [`Cache`] trait.
-///
-/// A real `CacheGroup` needs a type that implements `Cache`, but production code has no such
-/// implementation yet (`ConcurrentCache` / `LruCache` do not implement `Cache`), so we inline one here.
-struct TestCache {
-    data: std::sync::RwLock<HashMap<String, (Option<Bytes>, Instant)>>,
-}
-
-impl TestCache {
-    fn new() -> Self {
-        Self {
-            data: std::sync::RwLock::new(HashMap::new()),
-        }
-    }
-}
-
-impl Cache for TestCache {
-    fn get(&self, key: &str) -> Option<CacheEntry> {
-        let data = self.data.read().expect("TestCache read lock poisoned");
-        data.get(key).and_then(|(value, expire_at)| {
-            if Instant::now() < *expire_at {
-                Some(CacheEntry {
-                    value: value.clone(),
-                    expire_at: *expire_at,
-                })
-            } else {
-                None
-            }
-        })
-    }
-
-    fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration) {
-        let mut data = self.data.write().expect("TestCache write lock poisoned");
-        data.insert(key.to_string(), (value, Instant::now() + ttl));
-    }
-}
-
-/// Local-source getter for the client: in this test every key's owner is a remote node,
+/// Local-source getter for the client node: in this test every key's owner is a remote node,
 /// so a successful peer fetch never triggers the local getter.
 struct NoDataGetter;
 
@@ -75,18 +38,19 @@ impl Getter for NoDataGetter {
     }
 }
 
-/// Starts a peer node on a random port, returning (addr, base_url, group handle, server handle).
+/// Starts a peer node on a random port, returning (addr, base_url, shared data map, server handle).
 async fn start_node(
     group: &str,
 ) -> (
     String,
     String,
-    Arc<MockCacheGroup>,
+    common::NodeData,
     tokio::task::JoinHandle<()>,
 ) {
-    let cache_group = Arc::new(MockCacheGroup::new());
+    let data: common::NodeData = Arc::new(Mutex::new(HashMap::new()));
+    let cache_group = common::make_group(group, Arc::clone(&data));
     let mut groups = HashMap::new();
-    groups.insert(group.to_string(), cache_group.clone());
+    groups.insert(group.to_string(), cache_group);
 
     let app = build_router(CacheState::new(groups));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -101,7 +65,7 @@ async fn start_node(
             .expect("server exited unexpectedly");
     });
 
-    (addr, base_url, cache_group, handle)
+    (addr, base_url, data, handle)
 }
 
 /// Integration test: a real CacheGroup client fetches from the owner peer via consistent hashing.
@@ -112,7 +76,7 @@ async fn should_fetch_from_owner_peer_via_consistent_hash() {
     let mut nodes: Vec<(
         String,
         String,
-        Arc<MockCacheGroup>,
+        common::NodeData,
         tokio::task::JoinHandle<()>,
     )> = Vec::new();
     for _ in 0..n {
@@ -139,15 +103,15 @@ async fn should_fetch_from_owner_peer_via_consistent_hash() {
     let http_client = Arc::new(CacheClient::new(&base_urls[0]));
     let mut group = CacheGroup::new(
         GROUP,
-        TestCache::new(),
+        ConcurrentCache::new(1000),
         Arc::new(NoDataGetter),
         CacheGroupConfig::default(),
     );
     group.set_peers(Arc::new(picker), http_client);
 
-    // Act & Assert: scan several keys; for any key whose owner is not the client, pre-populate the
-    // value on the owner node — the client should route to that owner via consistent hashing and
-    // fetch the value over HTTP.
+    // Act & Assert: scan several keys; for any key whose owner is not the client, inject the
+    // value into the owner's getter-backed data map — the client should route to that owner
+    // via consistent hashing and fetch the value over HTTP.
     let mut verified = 0;
     for i in 0..200u32 {
         if verified >= 5 {
@@ -164,8 +128,12 @@ async fn should_fetch_from_owner_peer_via_consistent_hash() {
         let owner_idx = addrs.iter().position(|a| a.as_str() == owner).unwrap();
         let value = Bytes::from(format!("owned-by-node-{}", owner_idx).into_bytes());
 
-        // Pre-populate data on the owner node's MockCacheGroup.
-        nodes[owner_idx].2.put(&key, value.clone()).await;
+        // Inject data into the owner node's getter-backed map (not a mock cache).
+        nodes[owner_idx]
+            .2
+            .lock()
+            .unwrap()
+            .insert(key.clone(), value.clone());
 
         // Client query: should route to the owner peer and fetch.
         let got = group

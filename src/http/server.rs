@@ -1,3 +1,5 @@
+use crate::cache::ConcurrentCache;
+use crate::group::CacheGroup;
 use crate::http::CacheResponse;
 use axum::{
     Router,
@@ -12,43 +14,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 
-// ===== Cache value type (simulates CacheGroup) =====
-
-// Simplified cache group interface for the HTTP layer.
-// TODO: will be replaced with the real CacheGroup later.
-#[derive(Clone, Default)]
-pub struct MockCacheGroup {
-    data: Arc<RwLock<HashMap<String, Bytes>>>,
-}
-
-impl MockCacheGroup {
-    pub fn new() -> Self {
-        Self {
-            data: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    pub async fn get(&self, key: &str) -> Option<Bytes> {
-        let data = self.data.read().await;
-        data.get(key).cloned()
-    }
-
-    pub async fn put(&self, key: &str, value: Bytes) {
-        self.data.write().await.insert(key.to_string(), value);
-    }
-}
+/// The concrete cache group type the HTTP server serves.
+///
+/// The production backend is fixed to `ConcurrentCache<Option<Bytes>>`; see
+/// `design.md` D1 for why the server holds the concrete type instead of a trait object.
+pub type ServerCacheGroup = CacheGroup<ConcurrentCache<Option<Bytes>>>;
 
 // ===== Shared state =====
 
 #[derive(Clone)]
 pub struct CacheState {
     // group_name -> CacheGroup mapping.
-    groups: Arc<RwLock<HashMap<String, Arc<MockCacheGroup>>>>,
+    groups: Arc<RwLock<HashMap<String, Arc<ServerCacheGroup>>>>,
 }
 
 impl CacheState {
-    // Build shared state from a pre-populated group mapping.
-    pub fn new(groups: HashMap<String, Arc<MockCacheGroup>>) -> Self {
+    // Build shared state from a pre-constructed group mapping.
+    pub fn new(groups: HashMap<String, Arc<ServerCacheGroup>>) -> Self {
         Self {
             groups: Arc::new(RwLock::new(groups)),
         }
@@ -56,23 +38,34 @@ impl CacheState {
 }
 
 /// get cache (HTTP Handler)
+///
+/// Routes `/cache/{group}/{key}` to the real `CacheGroup::get`. The three result
+/// states map to: `Ok(Some)` -> 200 hit, `Ok(None)` -> 200 miss (covers null-cache
+/// hits and source-confirmed misses), `Err` -> 500 (a source failure must not
+/// masquerade as a miss, or callers would treat it as "key absent" and keep
+/// hammering the source).
 pub async fn get_cache(
     State(state): State<CacheState>,
     Path((group, key)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let groups = state.groups.read().await;
     let cache_group = match groups.get(&group) {
-        Some(g) => g.clone(),
+        Some(g) => Arc::clone(g),
         None => return (StatusCode::NOT_FOUND, "group not found").into_response(),
     };
     drop(groups);
 
     match cache_group.get(&key).await {
-        Some(bytes) => {
+        Ok(Some(bytes)) => {
             let value = String::from_utf8_lossy(&bytes).to_string();
             (StatusCode::OK, axum::Json(CacheResponse::hit(value))).into_response()
         }
-        None => (StatusCode::OK, axum::Json(CacheResponse::miss())).into_response(),
+        Ok(None) => (StatusCode::OK, axum::Json(CacheResponse::miss())).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cache group failed to load value",
+        )
+            .into_response(),
     }
 }
 
@@ -122,19 +115,49 @@ mod tests {
     // tower is declared in dev-dependencies; ServiceExt::oneshot drives the router in tests.
     use tower::ServiceExt;
 
-    // Helper: create a router pre-populated with test data.
+    use crate::error::CacheError;
+    use crate::getter::Getter;
+    use crate::group::CacheGroupConfig;
+    use async_trait::async_trait;
+    use std::collections::HashMap as StdHashMap;
+
+    /// In-test data source: returns pre-loaded values, like a real Getter backed by a DB.
+    struct MockGetter {
+        data: StdHashMap<String, Bytes>,
+    }
+
+    #[async_trait]
+    impl Getter for MockGetter {
+        async fn get(&self, key: &str) -> Result<Option<Bytes>, CacheError> {
+            Ok(self.data.get(key).cloned())
+        }
+    }
+
+    /// Builds a real `CacheGroup` whose getter serves the supplied `(key, value)` pairs.
+    fn make_group(name: &str, data: Vec<(&str, &str)>) -> Arc<ServerCacheGroup> {
+        let mut map = StdHashMap::new();
+        for (k, v) in data {
+            map.insert(k.to_string(), Bytes::from(v.to_string()));
+        }
+        Arc::new(CacheGroup::new(
+            name,
+            ConcurrentCache::new(100),
+            Arc::new(MockGetter { data: map }),
+            CacheGroupConfig::default(),
+        ))
+    }
+
+    // Helper: create a router pre-populated with two groups backed by real CacheGroups.
     async fn setup_router() -> Router {
         let mut groups = HashMap::new();
 
-        // Create the "user_profile" group and pre-populate data.
-        let group = MockCacheGroup::new();
-        group.put("123", Bytes::from("alice")).await;
-        group.put("456", Bytes::from("bob")).await;
-        groups.insert("user_profile".into(), Arc::new(group));
+        // The "user_profile" group serves two keys from its getter.
+        let user_profile = make_group("user_profile", vec![("123", "alice"), ("456", "bob")]);
+        groups.insert("user_profile".into(), user_profile);
 
-        // Create the "config" group (empty).
-        let config_group = MockCacheGroup::new();
-        groups.insert("config".into(), Arc::new(config_group));
+        // The "config" group has no data (its getter returns None for every key).
+        let config = make_group("config", vec![]);
+        groups.insert("config".into(), config);
 
         let state = CacheState::new(groups);
 
@@ -211,7 +234,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    // Test 4: hit in the second group.
+    // Test 4: hit for another key in the same group.
     #[tokio::test]
     async fn test_hit_in_second_group() {
         let app = setup_router().await;
