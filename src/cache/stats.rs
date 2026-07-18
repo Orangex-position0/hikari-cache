@@ -137,35 +137,65 @@ impl HotKeyTracker {
     }
 
     /// Return the top-n hottest keys.
+    ///
+    /// Also purges drained entries (in-window count == 0) so the map cannot grow
+    /// without bound. A drained entry is below threshold, so purge never drops a
+    /// key that would otherwise be returned.
     pub fn get_hot_keys(&self, top_n: usize) -> Vec<String> {
         let mut windows = self.windows.write().unwrap();
+        let threshold = self.hot_threshold;
 
         let mut counts: Vec<(String, u64)> = windows
             .iter_mut()
             .map(|(key, counter)| (key.clone(), counter.count()))
-            .filter(|(_, count)| *count >= self.hot_threshold)
+            .filter(|(_, count)| *count >= threshold)
             .collect();
 
         counts.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-        counts.into_iter().take(top_n).map(|(key, _)| key).collect()
+        let result: Vec<String> = counts.into_iter().take(top_n).map(|(key, _)| key).collect();
+
+        // Purge drained counters (count == 0); count() is idempotent here since
+        // cleanup already dropped out-of-window records during the collect above.
+        windows.retain(|_, counter| counter.count() > 0);
+
+        result
     }
 
     /// Number of keys currently classified as hot (in-window access count >= threshold).
     /// Cheaper than get_hot_keys: it skips cloning keys and sorting, only counts.
+    ///
+    /// Also purges drained entries (in-window count == 0): one retain pass both
+    /// tallies hot keys and reclaims counters whose window has emptied, so the map
+    /// cannot grow without bound as the hot set drifts. A drained entry is below
+    /// threshold, so removing it never changes the returned count.
     pub fn hot_keys_count(&self) -> usize {
         let mut windows = self.windows.write().unwrap();
-        windows
-            .iter_mut()
-            .map(|(_, counter)| counter.count())
-            .filter(|&c| c >= self.hot_threshold)
-            .count()
+        let threshold = self.hot_threshold;
+        let mut hot = 0;
+        windows.retain(|_, counter| {
+            let c = counter.count();
+            if c >= threshold {
+                hot += 1;
+            }
+            c > 0
+        });
+        hot
+    }
+
+    /// Number of keys currently tracked (test hook): proves drained entries are
+    /// purged rather than leaked. Production code does not call this, so it is
+    /// compiled out of the non-test build.
+    #[cfg(test)]
+    pub(crate) fn tracked_key_count(&self) -> usize {
+        self.windows.read().unwrap().len()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -377,5 +407,93 @@ mod tests {
         let hot_keys = tracker.get_hot_keys(10);
         // 4 keys x 100 accesses each, all exceeding the threshold of 50.
         assert_eq!(hot_keys.len(), 4);
+    }
+
+    #[test]
+    fn hot_keys_count_should_purge_drained_entries() {
+        let tracker = HotKeyTracker::new(Duration::from_millis(100), 5);
+
+        for _ in 0..10 {
+            tracker.record_access("hot");
+        }
+        for _ in 0..3 {
+            tracker.record_access("warm");
+        }
+        tracker.record_access("cold");
+
+        // All three keys are tracked while their windows are live.
+        assert_eq!(tracker.tracked_key_count(), 3);
+
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Every counter drains past the window: the count is 0 and all entries
+        // are reclaimed instead of leaking.
+        assert_eq!(tracker.hot_keys_count(), 0);
+        assert_eq!(tracker.tracked_key_count(), 0);
+    }
+
+    #[test]
+    fn hot_keys_count_should_count_only_active_hot_keys() {
+        let tracker = HotKeyTracker::new(Duration::from_millis(100), 5);
+
+        for _ in 0..10 {
+            tracker.record_access("stale");
+        }
+        // Let "stale" drain past the window before touching "active".
+        std::thread::sleep(Duration::from_millis(150));
+        for _ in 0..8 {
+            tracker.record_access("active");
+        }
+
+        // Only the still-active hot key counts; "stale" is drained and purged.
+        assert_eq!(tracker.hot_keys_count(), 1);
+        assert_eq!(tracker.tracked_key_count(), 1);
+    }
+
+    #[test]
+    fn hot_keys_count_purge_should_be_idempotent() {
+        let tracker = HotKeyTracker::new(Duration::from_secs(10), 5);
+
+        for _ in 0..6 {
+            tracker.record_access("hot");
+        }
+        for _ in 0..3 {
+            tracker.record_access("warm");
+        }
+
+        let first = tracker.hot_keys_count();
+        let second = tracker.hot_keys_count();
+
+        // No new access between calls: purge must not drop still-active entries,
+        // and the hot count stays invariant.
+        assert_eq!(first, second);
+        assert_eq!(first, 1);
+        assert_eq!(tracker.tracked_key_count(), 2);
+    }
+
+    proptest! {
+        #[test]
+        fn hot_keys_count_stays_stable_across_random_access(
+            accesses in prop::collection::vec("[a-z]{1,3}", 0..=60),
+            threshold in 1u64..=20,
+        ) {
+            // Long window so nothing expires mid-test: the only thing that could
+            // change the result between calls is the purge itself.
+            let tracker = HotKeyTracker::new(Duration::from_secs(10), threshold);
+            for key in &accesses {
+                tracker.record_access(key);
+            }
+
+            let distinct_keys: std::collections::HashSet<&str> =
+                accesses.iter().map(String::as_str).collect();
+
+            let first = tracker.hot_keys_count();
+            let second = tracker.hot_keys_count();
+
+            // Every distinct key is active within the window, so purge keeps them
+            // all and the hot count is invariant across repeated calls.
+            prop_assert_eq!(first, second);
+            prop_assert_eq!(tracker.tracked_key_count(), distinct_keys.len());
+        }
     }
 }
