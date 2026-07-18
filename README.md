@@ -3,8 +3,6 @@
 > 轻量级、无中心化的分布式只读缓存系统，用 Rust 实现。
 > 参考 Go [groupcache](https://github.com/golang/groupcache) 的 P2P 架构，
 > 补齐 W-TinyLFU 驱逐、TTL jitter、SingleFlight 防击穿、热点 key 发现等生产级特性。
->
-> 这是 [「7 Days, 7 Projects」](https://geektutu.com/7days-golang/) groupcache 的 Rust 复刻教学项目（hikari-cache）。
 
 ## 架构
 
@@ -125,9 +123,9 @@ let value = group.get("hot-key").await?; // Option<Bytes>
 多节点一致性哈希 + peer 回源的端到端验证见 `tests/distributed.rs`：它启动 3 个节点，
 验证 key 经一致性哈希路由到 owner 节点并经 HTTP 取回。
 
-> **当前状态**：HTTP server 尚未接入真实 `CacheGroup`（仍使用 `MockCacheGroup`，
-> 见 `src/http/server.rs` 顶部 TODO）。因此 `main.rs` 目前仅安装 Prometheus 指标导出器，
-> 多节点集群的 CLI 启动尚未实现。完整的端到端分布式验证以集成测试形式存在。
+> **当前状态**：HTTP server 已接入真实 `CacheGroup`（`MockCacheGroup` 已移除），
+> `main.rs` 提供 `--addr` / `--peers` 多节点 CLI（demo getter）启动真实集群节点。
+> 完整的端到端分布式验证以 `tests/distributed.rs` 全真实节点集成测试形式存在。
 
 ## Benchmark
 

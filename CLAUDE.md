@@ -30,9 +30,10 @@ cargo bench                                                         # 基准测�
 
 ## 当前状态与已知 TODO（修改前必读）
 
-- HTTP server **尚未接入真实 `CacheGroup`**，仍使用 `MockCacheGroup`（见 `src/http/server.rs` 顶部 TODO）。端到端分布式验证以 `tests/distributed.rs` 集成测试形式存在。
-- `main.rs` 目前仅安装 Prometheus 指标导出器，**没有多节点 CLI**（无 `--addr` / `--peers` 解析）。README 的快速开始走“库使用 + 测试”路线。
-- 生产代码尚无 `Cache` trait 的实现（`ConcurrentCache` / `LruCache` 均未实现 `Cache`）；测试中需自行实现，参考 `tests/distributed.rs::TestCache`。
+- HTTP server **已接入真实 `CacheGroup`**（type alias `ServerCacheGroup = CacheGroup<ConcurrentCache<Option<Bytes>>>`，见 `src/http/server.rs`），`MockCacheGroup` 已移除。handler 三态映射：`Ok(Some)`→200 hit、`Ok(None)`→200 miss、`Err`→500。端到端分布式验证以 `tests/distributed.rs` 全真实节点集成测试形式存在。
+- `main.rs` 已具备多节点 CLI（`--addr <ip:port>` / `--peers <addr1,...>`），用 demo getter 启动真实集群节点；README 的快速开始仍走“库使用 + 测试”路线（CLI 仅作演示，非生产数据源）。
+- **剩余 TODO**：docker-compose / release.yml（CICD，依赖本 CLI 落地，下一步）；节点动态成员变更、TLS/鉴权（远期）。
+- `Cache` trait 已统一为 async 契约，`ConcurrentCache<Option<Bytes>>` 实现该 trait 作为 `CacheGroup` 生产后端（见 `src/cache.rs`）；`MockCache` / `TestCache` / `MockCacheGroup` 均已移除，测试统一用真实后端。
 
 ## 项目结构
 

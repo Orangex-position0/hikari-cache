@@ -38,7 +38,7 @@ flowchart TD
     Client([Client])
 
     subgraph HTTP["HTTP 传输层 (src/http)"]
-        SRV["server.rs — axum Router<br/>(暂用 MockCacheGroup)"]
+        SRV["server.rs — axum Router<br/>(真实 CacheGroup)"]
         CLI["client.rs — CacheClient (reqwest)"]
         RESP["http.rs — CacheResponse"]
     end
@@ -251,11 +251,11 @@ flowchart LR
 - **共享响应类型** `CacheResponse { value: Option<String>, status: "hit"|"miss" }`（`http.rs`），server 序列化、client 反序列化。
 - **Server**（`server.rs`，axum）：
     - 路由 `GET /cache/{group}/{key}` → `get_cache` 处理器；`GET /metrics` → 实时渲染 Prometheus exposition。
-    - ⚠️ **当前使用 `MockCacheGroup`**（`HashMap` 占位），**尚未接入真实 `CacheGroup`**（见 `server.rs` 顶部 TODO）。因此 `main.rs` 目前仅安装指标导出器，**无多节点 CLI**。
+    - 已接入真实 `CacheGroup`（type alias `ServerCacheGroup = CacheGroup<ConcurrentCache<Option<Bytes>>>`）；handler 三态映射 `Ok(Some)`→200 hit、`Ok(None)`→200 miss、`Err`→500。`MockCacheGroup` 已移除。
     - Prometheus recorder 是进程级单例，经 `OnceLock` 懒加载并跨 router 共享，避免测试中重复 `install_recorder` 冲突。
 - **Client**（`client.rs`，reqwest）：`CacheClient`，`get_from(base_url, group, key)`；超时 5s / 连接超时 3s；`hit→Some(Bytes)`、`miss→None`、其余→`CacheClientError`。
 
-> 完整端到端分布式验证以集成测试形式存在（`tests/distributed.rs`）：用真实 `CacheGroup` 作客户端 + `MockCacheGroup` 作 peer 节点，验证 key 经一致性哈希路由到 owner 并经 HTTP 取回。
+> 完整端到端分布式验证以集成测试形式存在（`tests/distributed.rs`）：client 与 peer 节点均用真实 `CacheGroup`（peer 数据由 getter 提供），验证 key 经一致性哈希路由到 owner 并经 HTTP 取回。
 
 ## 9. 可观测性（`src/cache/stats.rs`、`src/cache/metrics.rs`）
 
@@ -282,9 +282,7 @@ flowchart LR
 
 ## 11. 当前限制与后续演进
 
-- **HTTP server 未接入真实 `CacheGroup`**（仍用 `MockCacheGroup`）。
-- **无多节点 CLI**（`main.rs` 仅安装指标导出器，无 `--addr`/`--peers` 解析）。
-- **`Cache` trait 在生产代码中无实现**，`ConcurrentCache`/`TinyLfuCache` 未接入 `CacheGroup`（见 §4）。
-- `SizedLruCache` / `SlidingWindowCounter` 的 `Vec` 实现、热点 map 无界增长等性能债（见 roadmap）。
+- `TinyLfuCache` 尚未接入 `CacheGroup`（独立结构，作为可替换驱逐后端的定位待定，见 roadmap P2）。
+- `SizedLruCache` / `SlidingWindowCounter` 的 `Vec` 实现、热点 map 无界增长等性能/正确性债（见 roadmap，部分由后续 change 修复）。
 
 详细的待办与计划见 [`roadmap.md`](roadmap.md)。
