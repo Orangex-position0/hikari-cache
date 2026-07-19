@@ -142,22 +142,34 @@ let value = group.get("hot-key").await?; // Option<Bytes>
 
 ### 命中率对比
 
-固定 seed 的 Zipf 负载（1000 个 key，缓存 100 entries，100K 次访问，偏度 s=1.5）：
+两类负载下 LRU vs W-TinyLFU 的命中率（集成测试断言 `tinylfu > lru`，数字经 `--nocapture` 可观察）：
+
+**偏斜负载（Zipf）** —— 固定 seed，1000 个 key，缓存 100 entries，100K 次访问，s=1.5：
 
 | 策略      | 命中率     |
 | --------- | ---------- |
 | LRU       | 92.06%     |
-| W-TinyLFU | 93.46%     |
-| **Delta** | **+1.40%** |
+| W-TinyLFU | 93.47%     |
+| **Delta** | **+1.41%** |
+
+**扫描负载（scan resistance）** —— 热点集 15 key 循环访问 + 周期性一次性扫描 200 个冷 key，缓存 100 entries：
+
+| 策略      | 命中率     |
+| --------- | ---------- |
+| LRU       | 21.82%     |
+| W-TinyLFU | 27.16%     |
+| **Delta** | **+5.35%** |
 
 ### 结论
 
-W-TinyLFU 用更高的单操作延迟（频率追踪 + 准入过滤开销）换取偏斜负载下的命中率优势。
-在 s=1.5 的极端偏度下两者都已接近最优，W-TinyLFU 仍严格占优（集成测试断言 `tinylfu > lru`）；
-偏度越低、一次性扫描越多，频率感知的相对优势越明显。
+W-TinyLFU 用更高的单操作延迟（频率追踪 + 准入过滤开销）换取命中率优势，优势大小取决于负载形态：
+在 s=1.5 的极端偏度下两者都已接近最优，W-TinyLFU 仅 +1.41%；**而当工作集夹杂一次性扫描时**，
+纯 LRU 被扫描反复冲刷、命中率掉到 21.82%，W-TinyLFU 靠 DoorKeeper 准入过滤保住热点，领先 5.35%
+（相对 +24.5%，是偏斜场景的约 4 倍）——这才是频率感知驱逐策略的核心卖点。
 
-> 绝对数值受机器与 Rust 版本影响，**相对对比**比绝对值更可靠。运行 `cargo bench`
-> 可在本机复现；Criterion 的 HTML 报告（`target/criterion/`）附带置信区间。
+> 绝对数值受机器与 Rust 版本影响，**相对对比**比绝对值更可靠。命中率由 `tests/cache_hit_rate.rs`
+> 与 `tests/scan_resistance.rs` 断言；运行 `cargo test -- --nocapture` 可在本机复现。
+> Criterion 的延迟基准（`target/criterion/`）单独由 `cargo bench` 产出。
 
 ## 设计决策
 
@@ -209,9 +221,11 @@ src/
 benches/
 └── cache_bench.rs      # Criterion 微基准（get / put / 混合读写）
 tests/
-├── cache_hit_rate.rs   # LRU vs W-TinyLFU 命中率对比
-├── distributed.rs      # 多节点一致性哈希端到端
-└── http_integration.rs # HTTP 层集成
+├── cache_hit_rate.rs    # LRU vs W-TinyLFU 命中率对比（Zipf 偏斜负载）
+├── scan_resistance.rs   # 扫描抗性对比（一次性扫描负载）
+├── distributed.rs       # 多节点一致性哈希端到端
+├── http_integration.rs  # HTTP 层集成
+└── common/mod.rs        # 共享测试 helper（命中率统计、CacheGroup 构造）
 ```
 
 ## 技术栈

@@ -57,21 +57,25 @@ impl<V: Clone> TinyLfuCache<V> {
     pub fn get(&mut self, key: &str) -> Option<&V> {
         let key_bytes = key.as_bytes();
 
+        // Record every access (hit or miss) in the frequency sketch. W-TinyLFU
+        // admits on access frequency, so a key must build frequency even while
+        // it keeps missing; otherwise a hot set larger than a segment can never
+        // gain the frequency to be admitted and the policy degrades to plain
+        // LRU (which is exactly what the scan-resistance test exposes).
+        self.record_access(key_bytes);
+
         // Look up by priority: Window -> Probation -> Protected.
         if let Some(entry) = self.window.get(key) {
-            self.sketch.increment(key_bytes);
             return Some(&entry.value);
         }
 
         if let Some(entry) = self.main_probation.remove(key) {
-            self.sketch.increment(key_bytes);
             // promote from Probation to Protected on re-access
             self.main_protected.put(key.to_string(), entry);
             return self.main_protected.get(key).map(|e| &e.value);
         }
 
         if let Some(entry) = self.main_protected.get(key) {
-            self.sketch.increment(key_bytes);
             return Some(&entry.value);
         }
 
@@ -101,15 +105,25 @@ impl<V: Clone> TinyLfuCache<V> {
         self.main_protected.remove(key);
     }
 
-    /// Estimate the frequency of an entry.
-    fn frequency(&self, key: &[u8]) -> u64 {
+    /// Record an access in the frequency sketch (DoorKeeper-gated).
+    ///
+    /// A key's first sighting only sets its DoorKeeper bit — a one-shot access
+    /// must not pick up frequency, or one-off scans would crowd out hot keys.
+    /// Only repeated accesses bump the Count-Min Sketch. This matches the
+    /// W-TinyLFU paper's DoorKeeper placement: the gate belongs on the
+    /// increment side, not the admission side.
+    fn record_access(&self, key: &[u8]) {
         if self.doorkeeper.check_and_mark(key) {
-            // Possibly seen before; consult the CMS.
-            self.sketch.estimate(key)
-        } else {
-            // First time seen; frequency is 0.
-            0
+            self.sketch.increment(key);
         }
+    }
+
+    /// Estimate the frequency of an entry for admission.
+    ///
+    /// The DoorKeeper already gated which accesses reached the sketch in
+    /// `record_access`, so admission reads the sketch directly.
+    fn frequency(&self, key: &[u8]) -> u64 {
+        self.sketch.estimate(key)
     }
 
     /// Try to admit a Window-evicted entry into the Main Cache.

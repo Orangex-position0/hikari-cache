@@ -5,8 +5,9 @@
 //! driven by the SAME fixed-seed Zipf key sequence, and we assert the
 //! frequency-aware policy retains a strictly higher hit rate.
 
-use hikari_cache::cache::lru::LruCache;
-use hikari_cache::cache::tiny_lfu::TinyLfuCache;
+mod common;
+use common::{lru_hit_rate, tinylfu_hit_rate};
+
 use rand::SeedableRng;
 use rand::distributions::Distribution;
 use rand::rngs::StdRng;
@@ -39,37 +40,6 @@ fn zipf_keys(count: usize, distinct: usize, exponent: f64, seed: u64) -> Vec<Str
     (0..count)
         .map(|_| format!("key-{}", zipf.sample(&mut rng)))
         .collect()
-}
-
-/// Run `keys` through an entry-based LRU and return its hit rate.
-fn lru_hit_rate(keys: &[String], capacity: usize) -> f64 {
-    let mut cache: LruCache<String, String> = LruCache::new(capacity);
-    let mut hits = 0usize;
-    for key in keys {
-        if cache.get(key).is_some() {
-            hits += 1;
-        } else {
-            cache.put(key.clone(), String::from("value"));
-        }
-    }
-    hits as f64 / keys.len() as f64
-}
-
-/// Run `keys` through a size-based W-TinyLFU and return its hit rate.
-///
-/// `capacity_bytes = entries * entry_size` aligns the entry count with the
-/// LRU baseline.
-fn tinylfu_hit_rate(keys: &[String], entries: usize, entry_size: usize) -> f64 {
-    let mut cache = TinyLfuCache::<String>::new(entries * entry_size);
-    let mut hits = 0usize;
-    for key in keys {
-        if cache.get(key).is_some() {
-            hits += 1;
-        } else {
-            cache.put(key.clone(), String::from("value"), entry_size);
-        }
-    }
-    hits as f64 / keys.len() as f64
 }
 
 #[test]

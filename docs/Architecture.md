@@ -7,14 +7,15 @@
 
 - 文档版本：v0.1.0
 - 对应项目版本：0.1.0
-- 更新日期：2026-07-16
+- 更新日期：2026-07-19
 - 维护人：Xu Chengzi
 
 ## 版本变更日志
 
-| 版本   | 日期       | 修改说明                                                                                                                          |
-| ------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 版本   | 日期       | 修改说明                                                                                                                                                                   |
+| ------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | v0.1.0 | 2026-07-16 | 初始版本：系统概览、模块分层、`get` 完整数据流、缓存抽象层（两套并行结构）、LRU→W-TinyLFU 驱逐演进、SingleFlight 防击穿、一致性哈希分布式、HTTP 传输层、可观测性、并发模型 |
+| v0.1.0 | 2026-07-19 | 对齐 P0 后的代码现状：缓存抽象层已统一为 async `Cache` trait（§4 重写）、`ConcurrentCache<Option<Bytes>>` 实现该 trait 作为生产后端；HTTP server 接入真实 `CacheGroup`；新增 `main.rs` 多节点 CLI（§8）；W-TinyLFU scan-resistance 修复（miss 也计频率、DoorKeeper 门在 increment 侧）与 `tests/scan_resistance.rs` |
 
 ## 1. 系统概览
 
@@ -38,7 +39,7 @@ flowchart TD
     Client([Client])
 
     subgraph HTTP["HTTP 传输层 (src/http)"]
-        SRV["server.rs — axum Router<br/>(真实 CacheGroup)"]
+        SRV["server.rs — axum Router<br/>(真实 ServerCacheGroup)"]
         CLI["client.rs — CacheClient (reqwest)"]
         RESP["http.rs — CacheResponse"]
     end
@@ -52,13 +53,16 @@ flowchart TD
     end
 
     subgraph CacheStack["缓存层 (src/cache)"]
-        TRAIT["cache.rs — Cache trait + ConcurrentCache"]
+        TRAIT["cache.rs — async Cache trait<br/>ConcurrentCache 实现该 trait"]
         TTL["ttl.rs — TtlCache"]
         LRU["lru.rs — LruCache"]
         TLFU["tiny_lfu.rs — TinyLfuCache（独立）"]
         OBS["stats.rs + metrics.rs"]
     end
 
+    MAIN["main.rs — 节点 CLI 入口<br/>(--addr / --peers)"]
+
+    MAIN --> SRV
     Client --> SRV
     GRP --> TRAIT
     GRP --> SF
@@ -67,7 +71,7 @@ flowchart TD
     GRP --> CLI
     PICK --> CH
     CLI -. "HTTP /cache/{g}/{k}" .-> SRV
-    SRV -. "TODO: 待接入" .-> GRP
+    SRV --> GRP
     TRAIT --> TTL
     TTL --> LRU
     TRAIT --> OBS
@@ -86,6 +90,7 @@ flowchart TD
 | `peer/`                         | `PeerPicker` trait 及基于一致性哈希的 HTTP 实现                                  |
 | `http/`                         | axum server + reqwest client + 共享响应类型                                      |
 | `getter.rs` / `error.rs`        | 回源回调抽象 / 错误类型                                                          |
+| `main.rs`                       | 节点二进制入口：解析 `--addr`/`--peers`，构造一致性哈希集群并启动 HTTP 节点（内置 demo getter，仅演示，非生产数据源） |
 
 ## 3. 核心数据流：一次 `get(key)` 的完整路径
 
@@ -93,7 +98,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Start([Client get key]) --> Lock["① 读锁访问本地缓存"]
+    Start([Client get key]) --> Lock["① 访问本地缓存（ConcurrentCache 取写锁，惰性过期）"]
     Lock --> Hit{"命中且未过期?"}
     Hit -- yes --> Refresh{"在 refresh 窗口内<br/>且 value=Some?"}
     Refresh -- yes --> Spawn["后台 spawn_refresh<br/>（用 refresh:key 去重）"]
@@ -135,41 +140,48 @@ flowchart TD
 
 配置默认值（`CacheGroupConfig`）：`cache_ttl = 60s`、`null_cache_ttl = 30s`、`refresh_ahead_window = 10s`。
 
-## 4. 缓存抽象层（重要：两套未统一的结构）
+## 4. 缓存抽象层（已统一为 async `Cache` trait）
 
-> ⚠️ 这是当前架构最需要诚实交代的一点：项目存在**两套并行的缓存抽象**，尚未统一。
+> ✅ P0 已完成：此前的「两套并行缓存抽象」已统一。`Cache` trait 改为 **async** 契约，`ConcurrentCache<Option<Bytes>>` 实现该 trait，作为 `CacheGroup` 与 HTTP server 的生产后端。
 
-### 4.1 三套结构
+### 4.1 生产链路
 
 ```mermaid
 flowchart LR
-    subgraph A["Stack A：CacheGroup 依赖（trait）"]
-        T["Cache trait<br/>get / set（同步）"]
-        T -. "生产代码无实现<br/>仅测试中有 MockCache/TestCache" .-> GRP2["CacheGroup&lt;C: Cache&gt;"]
-    end
-    subgraph B["Stack B：生产就绪但未接入 CacheGroup"]
-        CC["ConcurrentCache&lt;V&gt;<br/>async get/put + stats/metrics/hot-key"]
-        CC --> TTL2["TtlCache"]
-        TTL2 --> LRU2["LruCache"]
-    end
-    subgraph C["Stack C：独立"]
-        TLFU2["TinyLfuCache<br/>仅命中率测试使用"]
-    end
+    GRP["CacheGroup&lt;C: Cache&gt;<br/>(group.rs)"] -->|"async get/set"| CC["ConcurrentCache&lt;Option&lt;Bytes&gt;&gt;<br/>impl Cache (cache.rs)"]
+    CC -->|"RwLock 包装"| TTL["TtlCache<br/>惰性过期 + jitter"]
+    TTL --> LRU["LruCache<br/>O(1) LRU"]
+    CC -.->|"旁路"| OBS["stats / metrics / hot-key"]
+    TLFU["TinyLfuCache<br/>(独立，未接入)"] -.->|"仅对比测试"| TEST["cache_hit_rate.rs<br/>scan_resistance.rs"]
 ```
 
-| 结构                            | 接口形态                                          | 是否实现 `Cache` trait | 接入情况                                              |
-| ------------------------------- | ------------------------------------------------- | :--------------------: | ----------------------------------------------------- |
-| `Cache` trait（`cache.rs`）     | 同步 `get(&str)->Option<CacheEntry>` / `set(...)` |           —            | `CacheGroup` 的泛型约束；**生产代码无实现**           |
-| `ConcurrentCache`（`cache.rs`） | 异步 `get/put`，泛型 `V`                          |           ❌           | 带完整 stats/metrics/hot-key，**未接入 `CacheGroup`** |
-| `TtlCache`（`ttl.rs`）          | `&mut self`，惰性过期 + jitter                    |           ❌           | 被 `ConcurrentCache` 包装                             |
-| `LruCache`（`lru.rs`）          | `&mut self`，O(1) LRU                             |           ❌           | 被 `TtlCache` 包装                                    |
-| `TinyLfuCache`（`tiny_lfu.rs`） | `&mut self`，字节容量                             |           ❌           | **独立**，仅 `tests/cache_hit_rate.rs` 使用           |
+`Cache` trait（`src/cache.rs`）：
 
-### 4.2 为何未统一
+```rust
+#[async_trait]
+pub trait Cache: Send + Sync {
+    async fn get(&self, key: &str) -> Option<CacheEntry>;
+    async fn set(&self, key: &str, value: Option<Bytes>, ttl: Duration);
+}
+```
 
-`Cache` trait 的 `get` 是**同步**且返回 `Option<CacheEntry>`，而 `TtlCache` / `LruCache` / `TinyLfuCache` 都基于 `&mut self`（惰性过期与 recency 更新需要可变借用），无法直接实现该同步 trait，除非引入内部锁。因此测试中（`tests/distributed.rs::TestCache`、`group.rs::MockCache`）都用「`std::sync::RwLock<HashMap>` + 手写过期判断」来填补。
+| 结构                                        | 接口形态                              | 实现 `Cache` trait | 接入情况                                                                                          |
+| ------------------------------------------- | ------------------------------------- | :----------------: | ------------------------------------------------------------------------------------------------- |
+| `Cache` trait（`cache.rs`）                 | async `get -> Option<CacheEntry>`/`set` |         —          | `CacheGroup` 的泛型约束                                                                           |
+| `ConcurrentCache<Option<Bytes>>`（`cache.rs`） | async `get/put`，内含 stats/metrics/hot-key | ✅（`cache.rs:174`） | `CacheGroup` 与 server 的**生产后端**（`ServerCacheGroup = CacheGroup<ConcurrentCache<Option<Bytes>>>`） |
+| `TtlCache`（`ttl.rs`）                      | `&mut self`，惰性过期 + jitter        |         ❌         | 被 `ConcurrentCache` 内部 `RwLock` 包装                                                           |
+| `LruCache`（`lru.rs`）                      | `&mut self`，O(1) LRU                 |         ❌         | 被 `TtlCache` 包装                                                                                |
+| `TinyLfuCache`（`tiny_lfu.rs`）             | `&mut self`，字节容量                 |         ❌         | **独立**，仅命中率/扫描抗性对比测试使用                                                           |
 
-**后续演进方向**：为 `ConcurrentCache` / `TtlCache` 实现 `Cache` trait（内部加锁），使 `CacheGroup` 能直接使用带统计与指标的生产缓存；详见 [`roadmap.md`](roadmap.md)。
+### 4.2 统一的关键设计
+
+- **trait 改为 async**：`get`/`set` 均为 `async fn`，让 `ConcurrentCache`（内部持有 `tokio::sync::RwLock<TtlCache>`）可直接实现 trait——`&mut self` 的存储实现被锁封装在内部，trait 层只暴露 `&self`。这正是过去「同步 trait 无法实现 `&mut self` 后端」的根因解法。
+- **值类型固定为 `Option<Bytes>`**：`None` 即空值标记（null cache），供 `CacheGroup` 防缓存穿透；`get` 命中时把存储值原样塞进 `CacheEntry.value`，并把 `expire_at` 一并交给 `CacheGroup` 驱动 refresh-ahead（见 §3）。
+- **测试统一用真实后端**：`MockCache` / `TestCache` / `MockCacheGroup` 已全部移除，`group.rs` 与 `http/server.rs` 的测试直接构造 `ConcurrentCache<Option<Bytes>>` + 真实/桩 `Getter`。
+
+### 4.3 尚未纳入的：`TinyLfuCache`
+
+`TinyLfuCache` 仍为独立结构（`&mut self`、字节容量计），未实现 `Cache` trait，也未接入 `CacheGroup`。它目前仅作为命中率与扫描抗性的**可对比驱逐后端**出现在 `tests/cache_hit_rate.rs` 与 `tests/scan_resistance.rs`。是否将其纳入统一抽象见 [`roadmap.md`](roadmap.md)。
 
 ## 5. 驱逐策略演进：LRU → W-TinyLFU
 
@@ -190,30 +202,40 @@ W-TinyLFU 用「近期(recency) + 频率(frequency)」双信号，在偏斜负�
 
 ```mermaid
 flowchart LR
+    ACC(["每次 get/put（含 miss）"]) --> REC["record_access"]
+    REC --> DK{"DoorKeeper 门控<br/>(increment 侧)"}
+    DK -- "首次：仅置位" --> NOP["不计频率"]
+    DK -- "重复：已置位" --> CMS["Count-Min Sketch<br/>increment"]
+
     PUT([put 新 key]) --> W["Window LRU<br/>1% 容量"]
-    W -- "满则淘汰" --> ADM["准入裁决 admit_to_main"]
-    ADM --> DK{"DoorKeeper<br/>(Bloom)"}
-    DK --> FREQ["frequency()"]
-    FREQ --> CMS["Count-Min Sketch"]
+    W -- "满则淘汰" --> ADM["admit_to_main"]
+    ADM --> FREQ["frequency() 直接读 sketch"]
     FREQ --> POL{"candidate ≥ victim?"}
     POL -- yes --> PROB["Main Probation LRU<br/>20% × 99%"]
     POL -- no --> DROP["丢弃"]
     PROB -- "再次访问晋升" --> PROT["Main Protected LRU<br/>80% × 99%"]
 ```
 
-| 组件             | 参数（默认）                                        | 作用                                                 |
-| ---------------- | --------------------------------------------------- | ---------------------------------------------------- |
-| Window           | 1% 容量                                             | 新鲜 key 的试用期                                    |
-| Main Probation   | 容量 × 99% × 20%                                    | 准入后的试炼区                                       |
-| Main Protected   | 容量 × 99% × 80%                                    | 二次访问后晋升的保护区                               |
-| Count-Min Sketch | error_rate=0.01→width 272，confidence=0.999→depth 7 | 频率草图，原子计数器，周期性「折半衰减」实现老化     |
-| DoorKeeper       | fpp=0.03 的 Bloom Filter                            | 准入门：过滤只出现一次的 key，避免给频率草图注入噪声 |
+| 组件             | 参数（默认）                                        | 作用                                                                  |
+| ---------------- | --------------------------------------------------- | --------------------------------------------------------------------- |
+| Window           | 1% 容量                                             | 新鲜 key 的试用期                                                     |
+| Main Probation   | 容量 × 99% × 20%                                    | 准入后的试炼区                                                        |
+| Main Protected   | 容量 × 99% × 80%                                    | 二次访问后晋升的保护区                                                |
+| Count-Min Sketch | error_rate=0.01→width 272，confidence=0.999→depth 7 | 频率草图，原子计数器，周期性「折半衰减」实现老化                      |
+| DoorKeeper       | fpp=0.03 的 Bloom Filter                            | **increment 门**：首次访问仅置位、不计频率，只有重复访问才进 CMS，过滤一次性 key |
 
-- **容量按字节计**：`SizedLruCache` 以字节为单位跟踪容量，因此命中率测试（`tests/cache_hit_rate.rs`）需用 `ENTRY_SIZE` 把条目数对齐到 LRU 基线，保证公平对比。
+- **miss 也计频率**：`get` 命中或未命中都调用 `record_access`。若 miss 不计，一个大于某 segment 的热集合永远攒不到被准入所需的频率，策略退化为纯 LRU——这正是扫描抗性的关键修复点，详见 `src/cache/tiny_lfu.rs` 中 `get` 与 `record_access` 的注释。
+- **DoorKeeper 门在 increment 侧，不在 admission 侧**：符合 W-TinyLFU 论文（Einziger et al., 2017）的 DoorKeeper 放置——门控的是「哪些访问进入频率草图」，admission 时直接读 sketch 做 `frequency()` 比较，不再过 DoorKeeper。
+- **容量按字节计**：`SizedLruCache` 以字节为单位跟踪容量，因此命中率/扫描抗性测试（`tests/common/mod.rs` 的 `lru_hit_rate`/`tinylfu_hit_rate`）用 `ENTRY_SIZE` 把字节容量对齐到 LRU 的条目数基线，两种策略跑同一 key 序列，差距纯粹来自驱逐策略。
 - **准入裁决**（`admit_to_main`）：Probation 有空位直接插入；满载时候选者必须 `frequency(candidate) ≥ frequency(victim)` 才准入，否则静默丢弃。
 - **已知限制**：`SizedLruCache` 用 `Vec` 模拟 LRU（O(n) recency 更新）；`TwoQueueCache` 结构已声明但为死代码（roadmap 的降级方案）。
 
-**命中率结论**（固定 seed 的 Zipf 负载，1000 key / 缓存 100 / 100K 访问 / s=1.5，由 `tests/cache_hit_rate.rs` 断言）：W-TinyLFU 严格优于 LRU。详见 [README.md](../README.md#benchmark)。
+**命中率结论**：
+
+- **Zipf 偏斜负载**（固定 seed，1000 key / 缓存 100 / 100K 访问 / s=1.5，`tests/cache_hit_rate.rs` 断言）：W-TinyLFU 严格优于 LRU（领先约 +1.4%——偏斜负载下两者都已接近最优，差距本就不大）。
+- **扫描抗性**（热集合循环 × 一次性扫描批次，`tests/scan_resistance.rs` 断言）：纯 LRU 的热集合被每个扫描批次反复驱逐，W-TinyLFU 的 DoorKeeper 准入门把低频扫描 key 挡在 Main 之外、热集合常驻，差距显著拉大。这才是 W-TinyLFU 更高 per-op 成本（`cache_bench.rs` 显示 put ≈ 9× 慢于 LRU）的正当理由。
+
+详见 [README.md](../README.md#benchmark)。
 
 ## 6. SingleFlight 防击穿（`src/cache/singleflight.rs`）
 
@@ -227,6 +249,10 @@ flowchart LR
 ## 7. 分布式：一致性哈希与 peer 回源
 
 ### 7.1 一致性哈希（`src/consistent_hash.rs`）
+
+作用：决定 key 由集群中的哪个节点负责（路由/分片）。集群对同一 key 算出唯一 owner，保证每个 key 只有一个权威节点回源加载，避免多节点重复回源与状态分叉。
+
+组成：
 
 - **哈希环**：`BTreeMap<u128, String>`，key 为 MD5 哈希值（`u128::from_le_bytes`），value 为节点地址。
 - **虚拟节点**：每个真实节点插入 `replicas` 个虚拟节点（key 形如 `addr:i`），打散 key 分布、均衡负载。
@@ -254,6 +280,7 @@ flowchart LR
     - 已接入真实 `CacheGroup`（type alias `ServerCacheGroup = CacheGroup<ConcurrentCache<Option<Bytes>>>`）；handler 三态映射 `Ok(Some)`→200 hit、`Ok(None)`→200 miss、`Err`→500。`MockCacheGroup` 已移除。
     - Prometheus recorder 是进程级单例，经 `OnceLock` 懒加载并跨 router 共享，避免测试中重复 `install_recorder` 冲突。
 - **Client**（`client.rs`，reqwest）：`CacheClient`，`get_from(base_url, group, key)`；超时 5s / 连接超时 3s；`hit→Some(Bytes)`、`miss→None`、其余→`CacheClientError`。
+- **节点入口**（`main.rs`，二进制）：多节点 CLI。解析 `--addr <ip:port>` 与 `--peers <addr1,...>`，构造 `HttpPeerPicker`（`REPLICAS=50` 虚拟节点，全集群须一致）+ 真实 `CacheGroup`（`ConcurrentCache` 容量 10000）+ 内置 `DemoGetter`，再调 `build_router` 启动 axum 节点。`DemoGetter`（每 key 返回 `value-for-{key}`）**仅演示**；生产应作为库依赖并注入自己的 `Getter`（DB/API 客户端）。README 的快速开始走「库使用 + 测试」路线，CLI 仅作集群演示。
 
 > 完整端到端分布式验证以集成测试形式存在（`tests/distributed.rs`）：client 与 peer 节点均用真实 `CacheGroup`（peer 数据由 getter 提供），验证 key 经一致性哈希路由到 owner 并经 HTTP 取回。
 
@@ -282,7 +309,7 @@ flowchart LR
 
 ## 11. 当前限制与后续演进
 
-- `TinyLfuCache` 尚未接入 `CacheGroup`（独立结构，作为可替换驱逐后端的定位待定，见 roadmap P2）。
+- `TinyLfuCache` 仍是独立结构，未接入 `CacheGroup`/`Cache` trait，仅用于命中率（`tests/cache_hit_rate.rs`）与扫描抗性（`tests/scan_resistance.rs`）的对比测试；是否作为可替换驱逐后端纳入见 roadmap P2。
 - `SizedLruCache` / `SlidingWindowCounter` 的 `Vec` 实现、热点 map 无界增长等性能/正确性债（见 roadmap，部分由后续 change 修复）。
 
 详细的待办与计划见 [`roadmap.md`](roadmap.md)。
